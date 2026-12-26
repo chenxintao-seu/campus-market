@@ -10,6 +10,7 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
+//数据库中有item表
 @TableName("item")
 public class Item {
 

@@ -1,409 +1,450 @@
 {
-  "info": {
-    "_postman_id": "8a8c5c52-6f70-4ed2-9e68-c74d7e0d2a01",
-    "name": "Campus Market - Day 2 商品验收",
-    "description": "校园二手交易平台 Day 2：商品分页、筛选、新增、详情、修改、逻辑删除。先运行 00~04（只读基线），再运行 05~12；用 Collection Runner 按顺序一次跑完。",
-    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
-  },
-  "item": [
-    {
-      "name": "00 健康检查 /api/hello",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"GET /api/hello 返回 200\", function () {",
-              "  pm.response.to.have.status(200);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/hello",
-        "description": "确认服务已启动；不是商品 CRUD 必需，但可作为冒烟检查。"
-      }
-    },
-    {
-      "name": "01 分页列表（默认 current=1 size=3）",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () {",
-              "  pm.response.to.have.status(200);",
-              "});",
-              "const body = pm.response.json();",
-              "pm.test(\"第 1 页元数据正确\", function () {",
-              "  pm.expect(body.current).to.eql(1);",
-              "  pm.expect(body.size).to.eql(3);",
-              "  pm.expect(body.total).to.eql(10);",
-              "  pm.expect(body.pages).to.eql(4);",
-              "  pm.expect(body.records).to.be.an(\"array\");",
-              "  pm.expect(body.records.length).to.eql(3);",
-              "  pm.expect(body.records[0].id).to.eql(1);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=3",
-        "description": "初始状态：10 条未删除商品，按 created_at DESC, id DESC，共 4 页。"
-      }
-    },
-    {
-      "name": "02 筛选 - 在售",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"在售总数 8，且每条 status=1\", function () {",
-              "  pm.expect(body.total).to.eql(8);",
-              "  pm.expect(body.records.length).to.eql(8);",
-              "  pm.expect(body.records.every(function (r) { return r.status === 1; })).to.eql(true);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=10&status=1",
-        "description": "验证 status 可选筛选。"
-      }
-    },
-    {
-      "name": "03 筛选 - 教材分类的在售商品",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"教材在售 total=3\", function () {",
-              "  pm.expect(body.total).to.eql(3);",
-              "  pm.expect(body.records.every(function (r) { return r.categoryId === 1 && r.status === 1; })).to.eql(true);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=10&categoryId=1&status=1",
-        "description": "种子数据：教材分类有 3 条在售商品。"
-      }
-    },
-    {
-      "name": "04 筛选 - 关键字 Kindle",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"Kindle 关键字 total=1\", function () {",
-              "  pm.expect(body.total).to.eql(1);",
-              "  pm.expect(body.records[0].id).to.eql(6);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=10&keyword=Kindle",
-        "description": "种子数据里只有 id=6 的 Kindle。"
-      }
-    },
-    {
-      "name": "05 新增商品（动态标题）",
-      "event": [
-        {
-          "listen": "prerequest",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.collectionVariables.set(\"runTag\", \"D2-\" + Date.now());",
-              "pm.collectionVariables.unset(\"createdId\");"
-            ]
-          }
-        },
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"新增返回 201\", function () {",
-              "  pm.response.to.have.status(201);",
-              "});",
-              "const body = pm.response.json();",
-              "pm.test(\"新增商品字段正确\", function () {",
-              "  pm.expect(body.id).to.be.a(\"number\");",
-              "  pm.expect(body.title).to.include(pm.collectionVariables.get(\"runTag\"));",
-              "  pm.expect(body.status).to.eql(1);",
-              "  pm.expect(body.deleted).to.eql(0);",
-              "  pm.expect(Number(body.price)).to.eql(45.5);",
-              "});",
-              "pm.collectionVariables.set(\"createdId\", body.id);"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "POST",
-        "header": [
-          {
-            "key": "Content-Type",
-            "value": "application/json"
-          }
-        ],
-        "body": {
-          "mode": "raw",
-          "raw": "{\n  \"sellerId\": 1,\n  \"categoryId\": 1,\n  \"title\": \"Postman 验收商品 {{runTag}}\",\n  \"description\": \"automated day2 acceptance\",\n  \"price\": 45.5\n}",
-          "options": {
-            "raw": {
-              "language": "json"
-            }
-          }
-        },
-        "url": "{{baseUrl}}/api/items",
-        "description": "每次运行用时间戳生成唯一 runTag；把新商品 id 保存到 collection 变量 createdId，后续请求按顺序使用。"
-      }
-    },
-    {
-      "name": "06 详情 - 新建商品",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"详情返回 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"详情 id 是新建 id\", function () {",
-              "  pm.expect(body.id).to.eql(Number(pm.collectionVariables.get(\"createdId\")));",
-              "  pm.expect(body.deleted).to.eql(0);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items/{{createdId}}",
-        "description": "验证刚创建的商品可查。"
-      }
-    },
-    {
-      "name": "07 修改商品（PUT 整体更新）",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"修改返回 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"修改后的字段正确\", function () {",
-              "  pm.expect(body.categoryId).to.eql(2);",
-              "  pm.expect(body.status).to.eql(3);",
-              "  pm.expect(Number(body.price)).to.eql(39.9);",
-              "  pm.expect(body.title).to.include(\"已更新\");",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "PUT",
-        "header": [
-          {
-            "key": "Content-Type",
-            "value": "application/json"
-          }
-        ],
-        "body": {
-          "mode": "raw",
-          "raw": "{\n  \"categoryId\": 2,\n  \"title\": \"Postman 验收商品 {{runTag}} 已更新\",\n  \"description\": \"updated by collection\",\n  \"price\": 39.9,\n  \"status\": 3\n}",
-          "options": {
-            "raw": {
-              "language": "json"
-            }
-          }
-        },
-        "url": "{{baseUrl}}/api/items/{{createdId}}",
-        "description": "改成 categoryId=2、status=3、price=39.90，并修改标题。"
-      }
-    },
-    {
-      "name": "08 更新后按关键字搜索",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"更新后关键字命中 1 条\", function () {",
-              "  pm.expect(body.total).to.eql(1);",
-              "  pm.expect(body.records[0].id).to.eql(Number(pm.collectionVariables.get(\"createdId\")));",
-              "  pm.expect(body.records[0].status).to.eql(3);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=10&keyword={{runTag}}",
-        "description": "用这次运行的 runTag 搜，确认只能搜到刚修改的 1 条，status=3。"
-      }
-    },
-    {
-      "name": "09 删除 - 逻辑删除",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"逻辑删除返回 204\", function () {",
-              "  pm.response.to.have.status(204);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "DELETE",
-        "header": [],
-        "url": "{{baseUrl}}/api/items/{{createdId}}",
-        "description": "DELETE 预期 204；数据库记录还在，只是 deleted=1。"
-      }
-    },
-    {
-      "name": "10 删除后详情 - 应 404",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"删除后详情返回 404\", function () {",
-              "  pm.response.to.have.status(404);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items/{{createdId}}",
-        "description": "逻辑删除后 selectById 自动带 deleted=0，所以查不到。"
-      }
-    },
-    {
-      "name": "11 删除后列表 - 总数恢复 10",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
-              "const body = pm.response.json();",
-              "pm.test(\"总数回到 10\", function () {",
-              "  pm.expect(body.total).to.eql(10);",
-              "  pm.expect(body.pages).to.eql(4);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "GET",
-        "header": [],
-        "url": "{{baseUrl}}/api/items?current=1&size=3",
-        "description": "再次确认逻辑删除不会让普通分页看到记录。"
-      }
-    },
-    {
-      "name": "12 参数校验 - 空标题/负价格应 400",
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "pm.test(\"非法请求体返回 400\", function () {",
-              "  pm.response.to.have.status(400);",
-              "});"
-            ]
-          }
-        }
-      ],
-      "request": {
-        "method": "POST",
-        "header": [
-          {
-            "key": "Content-Type",
-            "value": "application/json"
-          }
-        ],
-        "body": {
-          "mode": "raw",
-          "raw": "{\n  \"sellerId\": 1,\n  \"categoryId\": 1,\n  \"title\": \"\",\n  \"price\": -1\n}",
-          "options": {
-            "raw": {
-              "language": "json"
-            }
-          }
-        },
-        "url": "{{baseUrl}}/api/items",
-        "description": "不会写入数据；@Valid 在进入 Service 前拦截。"
-      }
-    }
-  ],
-  "variable": [
-    {
-      "key": "baseUrl",
-      "value": "http://127.0.0.1:8080",
-      "type": "string"
-    },
-    {
-      "key": "runTag",
-      "value": "",
-      "type": "string"
-    },
-    {
-      "key": "createdId",
-      "value": "",
-      "type": "string"
-    }
-  ]
+    "info":  {
+                 "_postman_id":  "5ce0090d-2c79-488d-8e7d-19eea832450c",
+                 "name":  "Campus Market - Day 3 商品验收（统一 Result）",
+                 "description":  "校园二手交易平台 Day 2：商品分页、筛选、新增、详情、修改、逻辑删除。先运行 00~04（只读基线），再运行 05~12；用 Collection Runner 按顺序一次跑完。",
+                 "schema":  "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+             },
+    "item":  [
+                 {
+                     "name":  "00 健康检查 /api/hello",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"GET /api/hello 返回 200\", function () {",
+                                                                   "  pm.response.to.have.status(200);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/hello",
+                                     "description":  "确认服务已启动；不是商品 CRUD 必需，但可作为冒烟检查。"
+                                 }
+                 },
+                 {
+                     "name":  "01 分页列表（默认 current=1 size=3）",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () {",
+                                                                   "  pm.response.to.have.status(200);",
+                                                                   "});",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"第 1 页元数据正确\", function () {",
+                                                                   "  pm.expect(body.current).to.eql(1);",
+                                                                   "  pm.expect(body.size).to.eql(3);",
+                                                                   "  pm.expect(body.total).to.eql(10);",
+                                                                   "  pm.expect(body.pages).to.eql(4);",
+                                                                   "  pm.expect(body.records).to.be.an(\"array\");",
+                                                                   "  pm.expect(body.records.length).to.eql(3);",
+                                                                   "  pm.expect(body.records[0].id).to.eql(1);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=3",
+                                     "description":  "初始状态：10 条未删除商品，按 created_at DESC, id DESC，共 4 页。"
+                                 }
+                 },
+                 {
+                     "name":  "02 筛选 - 在售",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"在售总数 8，且每条 status=1\", function () {",
+                                                                   "  pm.expect(body.total).to.eql(8);",
+                                                                   "  pm.expect(body.records.length).to.eql(8);",
+                                                                   "  pm.expect(body.records.every(function (r) { return r.status === 1; })).to.eql(true);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=10\u0026status=1",
+                                     "description":  "验证 status 可选筛选。"
+                                 }
+                 },
+                 {
+                     "name":  "03 筛选 - 教材分类的在售商品",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"教材在售 total=3\", function () {",
+                                                                   "  pm.expect(body.total).to.eql(3);",
+                                                                   "  pm.expect(body.records.every(function (r) { return r.categoryId === 1 \u0026\u0026 r.status === 1; })).to.eql(true);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=10\u0026categoryId=1\u0026status=1",
+                                     "description":  "种子数据：教材分类有 3 条在售商品。"
+                                 }
+                 },
+                 {
+                     "name":  "04 筛选 - 关键字 Kindle",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"Kindle 关键字 total=1\", function () {",
+                                                                   "  pm.expect(body.total).to.eql(1);",
+                                                                   "  pm.expect(body.records[0].id).to.eql(6);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=10\u0026keyword=Kindle",
+                                     "description":  "种子数据里只有 id=6 的 Kindle。"
+                                 }
+                 },
+                 {
+                     "name":  "05 新增商品（动态标题）",
+                     "event":  [
+                                   {
+                                       "listen":  "prerequest",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.collectionVariables.set(\"runTag\", \"D2-\" + Date.now());",
+                                                                   "pm.collectionVariables.unset(\"createdId\");"
+                                                               ]
+                                                  }
+                                   },
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"新增返回 201\", function () {",
+                                                                   "  pm.response.to.have.status(201);",
+                                                                   "});",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"新增商品字段正确\", function () {",
+                                                                   "  pm.expect(body.id).to.be.a(\"number\");",
+                                                                   "  pm.expect(body.title).to.include(pm.collectionVariables.get(\"runTag\"));",
+                                                                   "  pm.expect(body.status).to.eql(1);",
+                                                                   "  pm.expect(body.deleted).to.eql(0);",
+                                                                   "  pm.expect(Number(body.price)).to.eql(45.5);",
+                                                                   "});",
+                                                                   "pm.collectionVariables.set(\"createdId\", body.id);"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "POST",
+                                     "header":  [
+                                                    {
+                                                        "key":  "Content-Type",
+                                                        "value":  "application/json"
+                                                    }
+                                                ],
+                                     "body":  {
+                                                  "mode":  "raw",
+                                                  "raw":  "{\n  \"sellerId\": 1,\n  \"categoryId\": 1,\n  \"title\": \"Postman 验收商品 {{runTag}}\",\n  \"description\": \"automated day2 acceptance\",\n  \"price\": 45.5\n}",
+                                                  "options":  {
+                                                                  "raw":  {
+                                                                              "language":  "json"
+                                                                          }
+                                                              }
+                                              },
+                                     "url":  "{{baseUrl}}/api/items",
+                                     "description":  "每次运行用时间戳生成唯一 runTag；把新商品 id 保存到 collection 变量 createdId，后续请求按顺序使用。"
+                                 }
+                 },
+                 {
+                     "name":  "06 详情 - 新建商品",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"详情返回 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"详情 id 是新建 id\", function () {",
+                                                                   "  pm.expect(body.id).to.eql(Number(pm.collectionVariables.get(\"createdId\")));",
+                                                                   "  pm.expect(body.deleted).to.eql(0);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items/{{createdId}}",
+                                     "description":  "验证刚创建的商品可查。"
+                                 }
+                 },
+                 {
+                     "name":  "07 修改商品（PUT 整体更新）",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"修改返回 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"修改后的字段正确\", function () {",
+                                                                   "  pm.expect(body.categoryId).to.eql(2);",
+                                                                   "  pm.expect(body.status).to.eql(3);",
+                                                                   "  pm.expect(Number(body.price)).to.eql(39.9);",
+                                                                   "  pm.expect(body.title).to.include(\"已更新\");",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "PUT",
+                                     "header":  [
+                                                    {
+                                                        "key":  "Content-Type",
+                                                        "value":  "application/json"
+                                                    }
+                                                ],
+                                     "body":  {
+                                                  "mode":  "raw",
+                                                  "raw":  "{\n  \"categoryId\": 2,\n  \"title\": \"Postman 验收商品 {{runTag}} 已更新\",\n  \"description\": \"updated by collection\",\n  \"price\": 39.9,\n  \"status\": 3\n}",
+                                                  "options":  {
+                                                                  "raw":  {
+                                                                              "language":  "json"
+                                                                          }
+                                                              }
+                                              },
+                                     "url":  "{{baseUrl}}/api/items/{{createdId}}",
+                                     "description":  "改成 categoryId=2、status=3、price=39.90，并修改标题。"
+                                 }
+                 },
+                 {
+                     "name":  "08 更新后按关键字搜索",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"更新后关键字命中 1 条\", function () {",
+                                                                   "  pm.expect(body.total).to.eql(1);",
+                                                                   "  pm.expect(body.records[0].id).to.eql(Number(pm.collectionVariables.get(\"createdId\")));",
+                                                                   "  pm.expect(body.records[0].status).to.eql(3);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=10\u0026keyword={{runTag}}",
+                                     "description":  "用这次运行的 runTag 搜，确认只能搜到刚修改的 1 条，status=3。"
+                                 }
+                 },
+                 {
+                     "name":  "09 删除 - 逻辑删除",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "const result = pm.response.json();",
+                                                                   "pm.test(\"逻辑删除返回 200 且为统一 Result\", function () {",
+                                                                   "  pm.response.to.have.status(200);",
+                                                                   "  pm.expect(result.code).to.eql(0);",
+                                                                   "  pm.expect(result.data).to.eql(null);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "DELETE",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items/{{createdId}}",
+                                     "description":  "DELETE 预期 200；返回 Result，data=null；数据库记录还在，只是 deleted=1。"
+                                 }
+                 },
+                 {
+                     "name":  "10 删除后详情 - 应 404",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"删除后详情返回 404\", function () {",
+                                                                   "  pm.response.to.have.status(404);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items/{{createdId}}",
+                                     "description":  "逻辑删除后 selectById 自动带 deleted=0，所以查不到。"
+                                 }
+                 },
+                 {
+                     "name":  "11 删除后列表 - 总数恢复 10",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"状态码 200\", function () { pm.response.to.have.status(200); });",
+                                                                   "const result = pm.response.json();",
+                                                                   "const body = result.data;",
+                                                                   "pm.test(\"Result.code = 0\", function () { pm.expect(result.code).to.eql(0); });",
+                                                                   "pm.test(\"总数回到 10\", function () {",
+                                                                   "  pm.expect(body.total).to.eql(10);",
+                                                                   "  pm.expect(body.pages).to.eql(4);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "GET",
+                                     "header":  [
+
+                                                ],
+                                     "url":  "{{baseUrl}}/api/items?current=1\u0026size=3",
+                                     "description":  "再次确认逻辑删除不会让普通分页看到记录。"
+                                 }
+                 },
+                 {
+                     "name":  "12 参数校验 - 空标题/负价格应 400",
+                     "event":  [
+                                   {
+                                       "listen":  "test",
+                                       "script":  {
+                                                      "type":  "text/javascript",
+                                                      "exec":  [
+                                                                   "pm.test(\"非法请求体返回 400\", function () {",
+                                                                   "  pm.response.to.have.status(400);",
+                                                                   "});"
+                                                               ]
+                                                  }
+                                   }
+                               ],
+                     "request":  {
+                                     "method":  "POST",
+                                     "header":  [
+                                                    {
+                                                        "key":  "Content-Type",
+                                                        "value":  "application/json"
+                                                    }
+                                                ],
+                                     "body":  {
+                                                  "mode":  "raw",
+                                                  "raw":  "{\n  \"sellerId\": 1,\n  \"categoryId\": 1,\n  \"title\": \"\",\n  \"price\": -1\n}",
+                                                  "options":  {
+                                                                  "raw":  {
+                                                                              "language":  "json"
+                                                                          }
+                                                              }
+                                              },
+                                     "url":  "{{baseUrl}}/api/items",
+                                     "description":  "不会写入数据；@Valid 在进入 Service 前拦截。"
+                                 }
+                 }
+             ],
+    "variable":  [
+                     {
+                         "key":  "baseUrl",
+                         "value":  "http://127.0.0.1:8080",
+                         "type":  "string"
+                     },
+                     {
+                         "key":  "runTag",
+                         "value":  "",
+                         "type":  "string"
+                     },
+                     {
+                         "key":  "createdId",
+                         "value":  "",
+                         "type":  "string"
+                     }
+                 ]
 }

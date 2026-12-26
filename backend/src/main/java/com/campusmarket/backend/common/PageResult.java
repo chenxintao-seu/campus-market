@@ -4,6 +4,10 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 
 import java.util.List;
 
+/*分页结果封装类，
+ 把 MyBatis-Plus 的分页对象 IPage<T>
+转换成项目自己定义的分页响应结构，
+供 Controller 返回给前端*/
 public class PageResult<T> {
 
     private final List<T> records;

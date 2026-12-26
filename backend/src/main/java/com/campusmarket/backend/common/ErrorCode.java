@@ -1,0 +1,37 @@
+package com.campusmarket.backend.common;
+
+import org.springframework.http.HttpStatus;
+
+public enum ErrorCode {
+
+    SUCCESS(0, "成功", HttpStatus.OK),
+    INVALID_PARAM(40001, "请求参数校验失败", HttpStatus.BAD_REQUEST),
+    RESOURCE_NOT_FOUND(40401, "资源不存在", HttpStatus.NOT_FOUND),
+    USERNAME_ALREADY_EXISTS(40901, "用户名已存在", HttpStatus.CONFLICT),
+    INVALID_CREDENTIALS(40101, "用户名或密码错误", HttpStatus.UNAUTHORIZED),
+    METHOD_NOT_ALLOWED(40501, "请求方法不支持", HttpStatus.METHOD_NOT_ALLOWED),
+    UNSUPPORTED_MEDIA_TYPE(41501, "Content-Type 不支持，请使用 application/json", HttpStatus.UNSUPPORTED_MEDIA_TYPE),
+    INTERNAL_ERROR(50000, "系统内部错误，请稍后重试", HttpStatus.INTERNAL_SERVER_ERROR);
+
+    private final int code;
+    private final String message;
+    private final HttpStatus httpStatus;
+
+    ErrorCode(int code, String message, HttpStatus httpStatus) {
+        this.code = code;
+        this.message = message;
+        this.httpStatus = httpStatus;
+    }
+
+    public int getCode() {
+        return code;
+    }
+
+    public String getMessage() {
+        return message;
+    }
+
+    public HttpStatus getHttpStatus() {
+        return httpStatus;
+    }
+}

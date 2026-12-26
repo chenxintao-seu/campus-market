@@ -8,10 +8,10 @@ import com.campusmarket.backend.dto.ItemUpdateRequest;
 import com.campusmarket.backend.entity.Item;
 import com.campusmarket.backend.mapper.ItemMapper;
 import com.campusmarket.backend.service.ItemService;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
-import org.springframework.web.server.ResponseStatusException;
+import com.campusmarket.backend.common.ErrorCode;
+import com.campusmarket.backend.common.exception.BusinessException;
 
 @Service
 public class ItemServiceImpl implements ItemService {
@@ -26,12 +26,13 @@ public class ItemServiceImpl implements ItemService {
     public Item create(ItemCreateRequest request) {
         Item item = new Item();
         item.setSellerId(request.getSellerId());
+        //将ItemCreateRequest相关的属性同步给item
         item.setCategoryId(request.getCategoryId());
         item.setTitle(request.getTitle());
         item.setDescription(request.getDescription());
         item.setPrice(request.getPrice());
         item.setStatus(1); // 新增默认在售；deleted 由数据库默认 0
-        itemMapper.insert(item);
+        itemMapper.insert(item);//做了这一步后它才成为数据库的一行
         return getDetail(item.getId());
     }
 
@@ -47,16 +48,16 @@ public class ItemServiceImpl implements ItemService {
     @Override
     public PageResult<Item> page(long current, long size, Long categoryId, Integer status, String keyword) {
         if (current < 1) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "current 必须 >= 1");
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "current 必须 >= 1");
         }
         if (size < 1 || size > 100) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "size 必须在 1 到 100 之间");
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "size 必须在 1 到 100 之间");
         }
         if (categoryId != null && categoryId < 1) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "categoryId 必须大于 0");
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "categoryId 必须大于 0");
         }
         if (status != null && (status < 1 || status > 3)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "status 只能是 1、2、3");
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "status 只能是 1、2、3");
         }
 
         String normalizedKeyword = keyword == null ? null : keyword.trim();
@@ -101,7 +102,7 @@ public class ItemServiceImpl implements ItemService {
         }
     }
 
-    private ResponseStatusException notFound() {
-        return new ResponseStatusException(HttpStatus.NOT_FOUND, "商品不存在或已删除");
+    private BusinessException notFound() {
+        return new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "商品不存在或已删除");
     }
 }
