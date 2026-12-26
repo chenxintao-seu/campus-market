@@ -16,5 +16,8 @@ Thumbs.db
 
 # Local env / secrets (never commit real credentials)
 .env
+# Local Spring profile secrets (never commit)
+application-local*.properties
+application-local*.yml
 .env.*
 !.env.example
