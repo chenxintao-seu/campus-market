@@ -342,3 +342,93 @@ npm.cmd run build
 - P0 必须现场走通：注册/登录 → 带图发布 → 搜索 → 详情 → 收藏 → 预约 → 取消 → 再次预约 → 卖家确认成交 → 管理员对**另一件仍在售商品**下架/恢复；成交商品保持 `已售出(2)`，旧订单/旧账号不被破坏。
 - 管理权限必须实测：未登录 401、普通用户 403/40302、启用管理员 200；非管理员前端看不到入口且直接访问 `/admin` 不进入管理页。
 - 后端 `mvnw.cmd package` 与前端 `npm run build` 均成功；构建警告、未做事项和验收结果以最终报告如实记录，未通过项优先修复。
+
+
+## 15. agent-service（Day 8 独立 Agent 服务）
+
+> 独立于后端/前端的新服务，只读调用 Spring Boot 公开接口；不修改商城业务、数据库结构或前端。
+
+### 15.1 功能
+
+- `GET /health`：健康检查。
+- `POST /api/agent/chat`：单轮对话，请求体 `{"message":"..."}`，返回 `{"answer":"...","tool_trace":[...]}`。
+- 两个只读工具：`search_items`（搜索商品）、`get_item_detail`（商品详情），通过 HTTP 调用 `/api/items`、`/api/items/{id}`。
+- 不开放任何写操作（发布/收藏/预约/管理）；不做会话持久化、登录接入、RAG、流式。
+
+### 15.2 目录
+
+```text
+agent-service\
+├─ app\
+│  ├─ main.py       FastAPI 入口（/health、/api/agent/chat）
+│  ├─ config.py     读取 .env
+│  ├─ llm.py        OpenAI 兼容 ChatModel
+│  ├─ tools.py      两个只读工具
+│  └─ agent.py      create_agent 组装 Agent
+├─ requirements.txt
+├─ .env.example
+├─ .gitignore
+└─ check_model.py / check_tools.py
+```
+
+### 15.3 环境准备
+
+- Python 3.11/3.12；本机用 `py -3.12`（不要用全局 `python`，它可能是 3.10）。
+- 首次创建虚拟环境并安装依赖：
+
+```powershell
+Set-Location D:\projects\campus-market\agent-service
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+- 若 PyPI 下载慢/失败，改用镜像：`.\.venv\Scripts\python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/`。
+
+### 15.4 环境变量
+
+复制 `.env.example` 为 `.env` 并填写（`.env` 被忽略，绝不提交）：
+
+```bash
+OPENAI_API_KEY=<你的 OpenAI 兼容服务密钥>
+OPENAI_BASE_URL=<服务地址，例如 https://api.deepseek.com>
+OPENAI_MODEL=<模型名，例如 deepseek-v4-flash>
+OPENAI_TIMEOUT=60
+BACKEND_BASE_URL=http://localhost:8080
+```
+
+### 15.5 启动
+
+先启动后端（工具依赖它）：
+
+```powershell
+Set-Location D:\projects\campus-market\backend
+.\mvnw.cmd spring-boot:run
+```
+
+再启动 agent-service（另开窗口）：
+
+```powershell
+Set-Location D:\projects\campus-market\agent-service
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### 15.6 调用示例
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/agent/chat -ContentType 'application/json' -Body '{"message":"hello"}'
+```
+
+### 15.7 验收命令
+
+- `.\.venv\Scripts\python.exe check_model.py`：验证模型连通（区分缺变量/鉴权失败/模型名错误/超时/网络失败）。
+- `.\.venv\Scripts\python.exe check_tools.py`：验证两个只读工具（含空结果、存在、不存在分支）。
+
+### 15.8 常见错误
+
+| 现象 | 处理 |
+| --- | --- |
+| 缺 `OPENAI_*` 变量 | 配置 `.env`，并确认在 agent-service 目录启动 |
+| 鉴权失败 401/403 | `OPENAI_API_KEY` 错误 |
+| 模型名错误 404 | `OPENAI_MODEL` 不对；DeepSeek 旧名 `deepseek-chat`/`deepseek-reasoner` 已停用，用 `deepseek-v4-flash`/`deepseek-v4-pro` |
+| 连不上后端 | Spring Boot 未启动，或 `BACKEND_BASE_URL` 不对 |
+| `java -jar` 报 `campus.jwt.secret` 解析失败 | JAR 有意排除本地密钥配置，改用 `.\mvnw.cmd spring-boot:run` |
