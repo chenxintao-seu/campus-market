@@ -11,6 +11,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
+import com.campusmarket.backend.dto.LoginRequest;
+import com.campusmarket.backend.dto.LoginResponse;
+
 
 @RestController
 @RequestMapping("/api/auth")
@@ -27,5 +30,11 @@ public class AuthController {
     public Result<RegisterResponse> register(@Valid @RequestBody RegisterRequest request) {
         RegisterResponse response = userService.register(request);
         return Result.success("注册成功", response);
+    }
+
+    //@PostMapping("/login")配合类上的 @RequestMapping("/api/auth")，就是POST /api/auth/login
+    @PostMapping("/login")
+    public Result<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+        return Result.success("登录成功", userService.login(request));
     }
 }

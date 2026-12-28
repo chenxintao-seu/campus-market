@@ -1,0 +1,104 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #303133;
+  background: #f5f7fa;
+}
+
+.app-layout {
+  min-height: 100vh;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 24px;
+  background: #fff;
+  border-bottom: 1px solid #e4e7ed;
+}
+
+.brand {
+  color: #303133;
+  font-size: 18px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: #606266;
+}
+
+.app-content {
+  max-width: 760px;
+  margin: 32px auto;
+  padding: 0 16px;
+}
+
+.auth-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.auth-card {
+  width: min(420px, 100%);
+}
+
+.auth-title {
+  margin: 0;
+  color: #303133;
+  font-size: 24px;
+  text-align: center;
+}
+
+.auth-subtitle {
+  margin: 8px 0 20px;
+  color: #606266;
+  text-align: center;
+}
+
+.auth-switch {
+  margin: 16px 0 0;
+  color: #606266;
+  font-size: 14px;
+  text-align: center;
+}
+
+.auth-switch a {
+  color: #409eff;
+  text-decoration: none;
+}
+
+.submit-button {
+  width: 100%;
+}
+
+.form-alert {
+  margin-bottom: 16px;
+}
+
+.muted {
+  color: #909399;
+  font-size: 14px;
+}
+
+.profile-card {
+  margin-bottom: 24px;
+}
