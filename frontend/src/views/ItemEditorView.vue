@@ -14,6 +14,7 @@ const categories = ref([])
 const loading = ref(true)
 const loadError = ref('')
 const permissionDenied = ref(false)
+const stateDenied = ref(false)
 const formError = ref('')
 const uploadError = ref('')
 const submitting = ref(false)
@@ -31,6 +32,7 @@ async function loadPage() {
   loading.value = true
   loadError.value = ''
   permissionDenied.value = false
+  stateDenied.value = false
 
   try {
     const categoryResponse = await http.get('/categories')
@@ -44,6 +46,10 @@ async function loadPage() {
     // 仅用于界面提示；真正防越权仍是后端的 requireOwnedItem。
     if (!authState.user || item.sellerId !== authState.user.id) {
       permissionDenied.value = true
+      return
+    }
+    if (![1, 3].includes(item.status)) {
+      stateDenied.value = true
       return
     }
 
@@ -167,6 +173,14 @@ function goBack() {
     <el-alert
       v-else-if="permissionDenied"
       title="只有商品发布者可以编辑此商品"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="form-alert"
+    />
+    <el-alert
+      v-else-if="stateDenied"
+      title="当前商品状态不允许编辑"
       type="warning"
       :closable="false"
       show-icon

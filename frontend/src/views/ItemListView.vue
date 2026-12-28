@@ -47,7 +47,7 @@ function syncFromQuery() {
   filters.categoryId = Number.isInteger(categoryId) && categoryId > 0 ? categoryId : ''
 
   const status = queryNumber(query.status)
-  filters.status = [1, 2, 3].includes(status) ? status : ''
+  filters.status = [1, 2, 3, 4].includes(status) ? status : ''
 
   const minPrice = queryNumber(query.minPrice)
   filters.minPrice = minPrice !== null && minPrice >= 0 ? minPrice : null
@@ -189,6 +189,7 @@ function categoryName(categoryId) {
         <el-form-item label="状态">
           <el-select v-model="filters.status" clearable placeholder="全部状态">
             <el-option label="在售" :value="1" />
+            <el-option label="已预约" :value="4" />
             <el-option label="已售出" :value="2" />
             <el-option label="已下架" :value="3" />
           </el-select>

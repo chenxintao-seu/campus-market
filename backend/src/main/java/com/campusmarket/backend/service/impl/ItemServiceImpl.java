@@ -15,10 +15,12 @@ import com.campusmarket.backend.mapper.UserMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import com.campusmarket.backend.common.ErrorCode;
+import com.campusmarket.backend.common.ItemStatus;
 import com.campusmarket.backend.common.exception.BusinessException;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import java.util.Objects;
 import java.math.BigDecimal;
+import java.util.List;
 
 @Service
 public class ItemServiceImpl implements ItemService {
@@ -48,7 +50,7 @@ public class ItemServiceImpl implements ItemService {
         item.setTitle(request.getTitle());
         item.setDescription(request.getDescription());
         item.setPrice(request.getPrice());
-        item.setStatus(1);
+        item.setStatus(ItemStatus.ON_SALE.getCode());
         itemMapper.insert(item);
         return getDetail(item.getId());
     }
@@ -75,8 +77,9 @@ public class ItemServiceImpl implements ItemService {
         if (categoryId != null && categoryId < 1) {
             throw new BusinessException(ErrorCode.INVALID_PARAM, "categoryId 必须大于 0");
         }
-        if (status != null && (status < 1 || status > 3)) {
-            throw new BusinessException(ErrorCode.INVALID_PARAM, "status 只能是 1、2、3");
+        if (status != null && (status < ItemStatus.ON_SALE.getCode()
+                || status > ItemStatus.RESERVED.getCode())) {
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "status 只能是 1、2、3、4");
         }
         if (minPrice != null && minPrice.signum() < 0) {
             throw new BusinessException(ErrorCode.INVALID_PARAM, "minPrice 不能为负数");
@@ -118,48 +121,81 @@ public class ItemServiceImpl implements ItemService {
 
     @Override
     public Item update(Long id, ItemUpdateRequest request, Long operatorId) {
-        requireOwnedItem(id, operatorId);
+        Item current = requireOwnedItem(id, operatorId);
+        if (!isEditable(current.getStatus())) {
+            throw new BusinessException(ErrorCode.STATE_CONFLICT, "当前商品状态不允许编辑");
+        }
         String imageUrl = request.getImageUrl();
         itemImageStorageService.validateImageUrl(imageUrl);
-        Item toUpdate = new Item();
-        toUpdate.setId(id);
-        toUpdate.setCategoryId(request.getCategoryId());
-        toUpdate.setTitle(request.getTitle());
-        toUpdate.setDescription(request.getDescription());
-        toUpdate.setPrice(request.getPrice());
-        toUpdate.setImageUrl(imageUrl);
 
-        int rows = itemMapper.updateById(toUpdate);
+        LambdaUpdateWrapper<Item> update = new LambdaUpdateWrapper<>();
+        update.eq(Item::getId, id)
+                .eq(Item::getSellerId, operatorId)
+                .in(Item::getStatus, ItemStatus.ON_SALE.getCode(), ItemStatus.OFF_SHELF.getCode())
+                .set(Item::getCategoryId, request.getCategoryId())
+                .set(Item::getTitle, request.getTitle())
+                .set(Item::getDescription, request.getDescription())
+                .set(Item::getPrice, request.getPrice());
+        if (imageUrl != null) {
+            update.set(Item::getImageUrl, imageUrl);
+        }
+        int rows = itemMapper.update(null, update);
         if (rows == 0) {
-            throw notFound();
+            throw new BusinessException(ErrorCode.STATE_CONFLICT,
+                    "商品状态已变化，无法编辑，请刷新后重试");
         }
         return getDetail(id);
     }
 
     @Override
     public Item updateStatus(Long id, Integer status, Long operatorId) {
-        requireOwnedItem(id, operatorId);
+        Item current = requireOwnedItem(id, operatorId);
+        if (!isAllowedManualStatusChange(current.getStatus(), status)) {
+            throw new BusinessException(ErrorCode.STATE_CONFLICT,
+                    "当前商品状态不允许执行该状态修改，请刷新后重试");
+        }
 
-        LambdaUpdateWrapper<Item> update = new LambdaUpdateWrapper<>();
-        update.eq(Item::getId, id)
-                .set(Item::getStatus, status);
-
-        if (itemMapper.update(null, update) == 0) {
-            throw notFound();
+        int rows = itemMapper.updateOwnerStatusIfCurrent(id, operatorId,
+                current.getStatus(), status);
+        if (rows == 0) {
+            throw new BusinessException(ErrorCode.STATE_CONFLICT,
+                    "商品状态已变化，请刷新后重试");
         }
         return getDetail(id);
     }
 
     @Override
     public void delete(Long id, Long operatorId) {
-        requireOwnedItem(id, operatorId);
-        if (itemMapper.deleteById(id) == 0) {
-            throw notFound();
+        Item current = requireOwnedItem(id, operatorId);
+        if (!isEditable(current.getStatus())) {
+            throw new BusinessException(ErrorCode.STATE_CONFLICT, "当前商品状态不允许删除");
+        }
+        int rows = itemMapper.deleteIfOwnerAndEditable(id, operatorId,
+                ItemStatus.ON_SALE.getCode(), ItemStatus.OFF_SHELF.getCode());
+        if (rows == 0) {
+            throw new BusinessException(ErrorCode.STATE_CONFLICT,
+                    "商品状态已变化，无法删除，请刷新后重试");
         }
     }
 
     private BusinessException notFound() {
         return new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "商品不存在或已删除");
+    }
+
+    private boolean isEditable(Integer status) {
+        return Objects.equals(status, ItemStatus.ON_SALE.getCode())
+                || Objects.equals(status, ItemStatus.OFF_SHELF.getCode());
+    }
+
+    private boolean isAllowedManualStatusChange(Integer from, Integer to) {
+        if (from == null || to == null) {
+            return false;
+        }
+        boolean fromOnSale = Objects.equals(from, ItemStatus.ON_SALE.getCode());
+        boolean fromOffShelf = Objects.equals(from, ItemStatus.OFF_SHELF.getCode());
+        return (fromOnSale && (Objects.equals(to, ItemStatus.SOLD.getCode())
+                || Objects.equals(to, ItemStatus.OFF_SHELF.getCode())))
+                || (fromOffShelf && Objects.equals(to, ItemStatus.ON_SALE.getCode()));
     }
 
     private Item requireOwnedItem(Long id, Long operatorId) {
@@ -177,5 +213,14 @@ public class ItemServiceImpl implements ItemService {
         Item item = getDetail(id);
         User seller = userMapper.selectById(item.getSellerId());
         return ItemDetailResponse.from(item, seller);
+    }
+
+    @Override
+    public List<Item> listMine(Long sellerId) {
+        // @TableLogic 会自动追加 deleted = 0；这里只按 JWT 中的卖家 id 查询。
+        return itemMapper.selectList(new LambdaQueryWrapper<Item>()
+                .eq(Item::getSellerId, sellerId)
+                .orderByDesc(Item::getCreatedAt)
+                .orderByDesc(Item::getId));
     }
 }

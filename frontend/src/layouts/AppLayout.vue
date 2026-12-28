@@ -20,6 +20,11 @@ function logout() {
         <nav class="main-nav" aria-label="主导航">
           <router-link to="/">逛商品</router-link>
           <router-link :to="{ name: 'item-create' }">发布商品</router-link>
+          <template v-if="authState.token">
+            <router-link :to="{ name: 'my-favorites' }">我的收藏</router-link>
+            <router-link :to="{ name: 'my-orders' }">我的预约</router-link>
+            <router-link :to="{ name: 'my-items' }">我的发布</router-link>
+          </template>
         </nav>
       </div>
 

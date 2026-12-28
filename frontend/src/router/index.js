@@ -7,6 +7,9 @@ import RegisterView from '../views/RegisterView.vue'
 import ItemListView from '../views/ItemListView.vue'
 import ItemDetailView from '../views/ItemDetailView.vue'
 import ItemEditorView from '../views/ItemEditorView.vue'
+import MyFavoritesView from '../views/MyFavoritesView.vue'
+import MyOrdersView from '../views/MyOrdersView.vue'
+import MyItemsView from '../views/MyItemsView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -53,6 +56,24 @@ const router = createRouter({
           path: 'me',
           name: 'account',
           component: HomeView,
+          meta: { requiresAuth: true },
+        },
+        {
+          path: 'me/favorites',
+          name: 'my-favorites',
+          component: MyFavoritesView,
+          meta: { requiresAuth: true },
+        },
+        {
+          path: 'me/orders',
+          name: 'my-orders',
+          component: MyOrdersView,
+          meta: { requiresAuth: true },
+        },
+        {
+          path: 'me/items',
+          name: 'my-items',
+          component: MyItemsView,
           meta: { requiresAuth: true },
         },
       ],

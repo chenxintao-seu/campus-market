@@ -23,6 +23,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 16px;
   padding: 14px 24px;
   background: #fff;
@@ -39,6 +40,8 @@ body {
 .account {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 16px;
   color: #606266;
 }
@@ -106,7 +109,15 @@ body {
 .header-left {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 20px;
+}
+
+.main-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
 }
 
 .main-nav a,
@@ -121,8 +132,19 @@ body {
   color: #409eff;
 }
 
+.main-nav a.router-link-exact-active {
+  color: #409eff;
+  font-weight: 600;
+}
+
 .account-name {
   font-size: 14px;
+}
+
+.account-link,
+.account-name,
+.account .el-button {
+  white-space: nowrap;
 }
 
 @media (max-width: 600px) {

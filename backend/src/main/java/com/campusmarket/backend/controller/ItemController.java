@@ -26,6 +26,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import com.campusmarket.backend.dto.ItemDetailResponse;
 import java.math.BigDecimal;
+import java.util.List;
 
 @RestController
 @RequestMapping("/api/items")
@@ -42,6 +43,12 @@ public class ItemController {
     public Result<Item> create(@Valid @RequestBody ItemCreateRequest request) {
         Long sellerId = CurrentUserContext.require().getId();
         return Result.success(itemService.create(request, sellerId));
+    }
+
+    @GetMapping("/mine")
+    public Result<List<Item>> listMine() {
+        Long sellerId = CurrentUserContext.require().getId();
+        return Result.success(itemService.listMine(sellerId));
     }
 
     @PublicEndpoint

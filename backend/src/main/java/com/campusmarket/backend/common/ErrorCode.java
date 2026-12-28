@@ -8,6 +8,7 @@ public enum ErrorCode {
     INVALID_PARAM(40001, "请求参数校验失败", HttpStatus.BAD_REQUEST),
     RESOURCE_NOT_FOUND(40401, "资源不存在", HttpStatus.NOT_FOUND),
     USERNAME_ALREADY_EXISTS(40901, "用户名已存在", HttpStatus.CONFLICT),
+    STATE_CONFLICT(40902, "当前状态不允许该操作，请刷新后重试", HttpStatus.CONFLICT),
     INVALID_CREDENTIALS(40101, "用户名或密码错误", HttpStatus.UNAUTHORIZED),
     UNAUTHORIZED(40100, "未登录或登录已过期", HttpStatus.UNAUTHORIZED),
     FORBIDDEN(40301, "无权操作该商品", HttpStatus.FORBIDDEN),
