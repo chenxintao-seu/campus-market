@@ -8,31 +8,48 @@ import com.campusmarket.backend.dto.ItemUpdateRequest;
 import com.campusmarket.backend.entity.Item;
 import com.campusmarket.backend.mapper.ItemMapper;
 import com.campusmarket.backend.service.ItemService;
+import com.campusmarket.backend.service.ItemImageStorageService;
+import com.campusmarket.backend.dto.ItemDetailResponse;
+import com.campusmarket.backend.entity.User;
+import com.campusmarket.backend.mapper.UserMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import com.campusmarket.backend.common.ErrorCode;
 import com.campusmarket.backend.common.exception.BusinessException;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import java.util.Objects;
+import java.math.BigDecimal;
 
 @Service
 public class ItemServiceImpl implements ItemService {
 
     private final ItemMapper itemMapper;
+    private final ItemImageStorageService itemImageStorageService;
 
-    public ItemServiceImpl(ItemMapper itemMapper) {
+    private final UserMapper userMapper;
+
+    public ItemServiceImpl(ItemMapper itemMapper,
+                           ItemImageStorageService itemImageStorageService,
+                           UserMapper userMapper) {
         this.itemMapper = itemMapper;
+        this.itemImageStorageService = itemImageStorageService;
+        this.userMapper = userMapper;
     }
 
     @Override
-    public Item create(ItemCreateRequest request) {
+    public Item create(ItemCreateRequest request, Long sellerId) {
+        String imageUrl = request.getImageUrl();
+        itemImageStorageService.validateImageUrl(imageUrl);
+        //create 在构造 Item 前校验，并设置图片
         Item item = new Item();
-        item.setSellerId(request.getSellerId());
-        //将ItemCreateRequest相关的属性同步给item
+        item.setImageUrl(imageUrl);
+        item.setSellerId(sellerId);
         item.setCategoryId(request.getCategoryId());
         item.setTitle(request.getTitle());
         item.setDescription(request.getDescription());
         item.setPrice(request.getPrice());
-        item.setStatus(1); // 新增默认在售；deleted 由数据库默认 0
-        itemMapper.insert(item);//做了这一步后它才成为数据库的一行
+        item.setStatus(1);
+        itemMapper.insert(item);
         return getDetail(item.getId());
     }
 
@@ -46,7 +63,9 @@ public class ItemServiceImpl implements ItemService {
     }
 
     @Override
-    public PageResult<Item> page(long current, long size, Long categoryId, Integer status, String keyword) {
+    public PageResult<Item> page(long current, long size, Long categoryId, Integer status,
+                                 String keyword, BigDecimal minPrice, BigDecimal maxPrice,
+                                 String sort) {
         if (current < 1) {
             throw new BusinessException(ErrorCode.INVALID_PARAM, "current 必须 >= 1");
         }
@@ -59,50 +78,104 @@ public class ItemServiceImpl implements ItemService {
         if (status != null && (status < 1 || status > 3)) {
             throw new BusinessException(ErrorCode.INVALID_PARAM, "status 只能是 1、2、3");
         }
+        if (minPrice != null && minPrice.signum() < 0) {
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "minPrice 不能为负数");
+        }
+        if (maxPrice != null && maxPrice.signum() < 0) {
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "maxPrice 不能为负数");
+        }
+        if (minPrice != null && maxPrice != null && minPrice.compareTo(maxPrice) > 0) {
+            throw new BusinessException(ErrorCode.INVALID_PARAM, "minPrice 不能大于 maxPrice");
+        }
 
-        String normalizedKeyword = keyword == null ? null : keyword.trim();
+        String normalizedKeyword = StringUtils.hasText(keyword) ? keyword.trim() : null;
+        String normalizedSort = StringUtils.hasText(sort) ? sort.trim() : "latest";
+
         LambdaQueryWrapper<Item> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(categoryId != null, Item::getCategoryId, categoryId)
                 .eq(status != null, Item::getStatus, status)
-                .like(StringUtils.hasText(normalizedKeyword), Item::getTitle, normalizedKeyword)
-                .orderByDesc(Item::getCreatedAt)
-                .orderByDesc(Item::getId);
+                .ge(minPrice != null, Item::getPrice, minPrice)
+                .le(maxPrice != null, Item::getPrice, maxPrice)
+                .and(normalizedKeyword != null,
+                        w -> w.like(Item::getTitle, normalizedKeyword)
+                                .or()
+                                .like(Item::getDescription, normalizedKeyword));
+
+        switch (normalizedSort) {
+            case "latest" -> wrapper.orderByDesc(Item::getCreatedAt)
+                    .orderByDesc(Item::getId);
+            case "priceAsc" -> wrapper.orderByAsc(Item::getPrice)
+                    .orderByDesc(Item::getCreatedAt).orderByDesc(Item::getId);
+            case "priceDesc" -> wrapper.orderByDesc(Item::getPrice)
+                    .orderByDesc(Item::getCreatedAt).orderByDesc(Item::getId);
+            default -> throw new BusinessException(ErrorCode.INVALID_PARAM,
+                    "sort 只支持 latest、priceAsc、priceDesc");
+        }
 
         Page<Item> result = itemMapper.selectPage(new Page<>(current, size), wrapper);
         return PageResult.from(result);
     }
 
     @Override
-    public Item update(Long id, ItemUpdateRequest request) {
-        if (itemMapper.selectById(id) == null) {
-            throw notFound();
-        }
-
-        // 只放要修改的字段；createdAt、updatedAt 保持 null，交给数据库维护。
+    public Item update(Long id, ItemUpdateRequest request, Long operatorId) {
+        requireOwnedItem(id, operatorId);
+        String imageUrl = request.getImageUrl();
+        itemImageStorageService.validateImageUrl(imageUrl);
         Item toUpdate = new Item();
         toUpdate.setId(id);
         toUpdate.setCategoryId(request.getCategoryId());
         toUpdate.setTitle(request.getTitle());
         toUpdate.setDescription(request.getDescription());
         toUpdate.setPrice(request.getPrice());
-        toUpdate.setStatus(request.getStatus());
+        toUpdate.setImageUrl(imageUrl);
 
-        itemMapper.updateById(toUpdate);
+        int rows = itemMapper.updateById(toUpdate);
+        if (rows == 0) {
+            throw notFound();
+        }
         return getDetail(id);
     }
 
     @Override
-    public void delete(Long id) {
-        if (itemMapper.selectById(id) == null) {
+    public Item updateStatus(Long id, Integer status, Long operatorId) {
+        requireOwnedItem(id, operatorId);
+
+        LambdaUpdateWrapper<Item> update = new LambdaUpdateWrapper<>();
+        update.eq(Item::getId, id)
+                .set(Item::getStatus, status);
+
+        if (itemMapper.update(null, update) == 0) {
             throw notFound();
         }
-        int rows = itemMapper.deleteById(id);
-        if (rows == 0) {
+        return getDetail(id);
+    }
+
+    @Override
+    public void delete(Long id, Long operatorId) {
+        requireOwnedItem(id, operatorId);
+        if (itemMapper.deleteById(id) == 0) {
             throw notFound();
         }
     }
 
     private BusinessException notFound() {
         return new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "商品不存在或已删除");
+    }
+
+    private Item requireOwnedItem(Long id, Long operatorId) {
+        Item item = itemMapper.selectById(id);
+        if (item == null) {
+            throw notFound();
+        }
+        if (!Objects.equals(item.getSellerId(), operatorId)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN);
+        }
+        return item;
+    }
+    @Override
+    public ItemDetailResponse getDetailView(Long id) {
+        Item item = getDetail(id);
+        User seller = userMapper.selectById(item.getSellerId());
+        return ItemDetailResponse.from(item, seller);
     }
 }

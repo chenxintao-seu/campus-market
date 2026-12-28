@@ -16,6 +16,9 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -82,6 +85,21 @@ public class GlobalExceptionHandler {
         log.error("未预期异常", ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(Result.failure(ErrorCode.INTERNAL_ERROR));
+    }
+
+    //这样超大上传会返回 HTTP 400、code=40001，不会掉进最后的通用 500
+    @ExceptionHandler(MultipartException.class)
+    public ResponseEntity<Result<Void>> handleMultipart(MultipartException ex) {
+        if (ex instanceof MaxUploadSizeExceededException
+                || ex.getCause() instanceof MaxUploadSizeExceededException) {
+            return badRequest("图片大小不能超过 5MB");
+        }
+        return badRequest("请使用 multipart/form-data 上传 file 字段");
+    }
+
+    @ExceptionHandler(MissingServletRequestPartException.class)
+    public ResponseEntity<Result<Void>> handleMissingFile(MissingServletRequestPartException ex) {
+        return badRequest("缺少 file 图片文件");
     }
 
     private ResponseEntity<Result<Void>> badRequest(String message) {

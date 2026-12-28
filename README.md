@@ -1,6 +1,6 @@
 # 校园二手交易平台（Campus Market）
 
-当前完成到 Day 4：在注册能力之上，完成了登录、JWT 签发与验签、Spring MVC 认证拦截器、ThreadLocal 当前用户、`GET /api/user/me`，以及 Vue 3 前端的注册、登录和路由守卫联动。
+当前完成到 Day 5：在 Day 4 的注册、登录、JWT、`GET /api/user/me` 基础上，补齐了分类、商品筛选搜索与公开详情、带图发布与编辑、上下架/状态变更、商品所有权校验，以及对应的 Vue 3 页面。
 
 ## 技术栈
 
@@ -14,67 +14,60 @@
 
 - `backend/`：Spring Boot 后端
 - `frontend/`：Vue 3 前端
-- `db/schema.sql`：建库、建表、索引和外键（含 `user.role`）
-- `db/seed.sql`：本地演示数据（只用于学习）
-- `api/campus-market-items.postman_collection.json`：Day 2 商品接口验收集合
+- `db/schema.sql`：全新建库使用的表结构（已包含 `item.image_url`）
+- `db/seed.sql`：Day 2 的基础种子数据
+- `db/day5-add-item-image.sql`：Day 4 已有数据库的一次性图片列迁移
+- `db/day5-demo-items.sql`：Day 5 的 24 条演示商品
+- `api/campus-market-items.postman_collection.json`：Day 2 商品接口验收集合（历史版本）
 
-## 认证接口
+## 接口速查
 
-| 方法 | 路径 | 是否需要 token | 说明 |
+### 认证
+
+| 方法 | 路径 | 需要 token | 说明 |
 | --- | --- | --- | --- |
-| POST | `/api/auth/register` | 否 | 注册；成功返回 HTTP 201 |
-| POST | `/api/auth/login` | 否 | 登录；成功返回 `data.token` 和公开用户信息 |
-| GET | `/api/user/me` | 是 | 请求头带 `Authorization: Bearer <token>` |
+| POST | `/api/auth/register` | 否 | 注册，成功返回 HTTP 201 |
+| POST | `/api/auth/login` | 否 | 成功返回 `data.token` 和公开用户信息 |
+| GET | `/api/user/me` | 是 | `Authorization: Bearer <token>` |
 
-- 登录失败统一返回 HTTP 401、`code=40101`、`message=用户名或密码错误`。
-- 无 token、token 格式错误、签名错误或过期，统一返回 HTTP 401、`code=40100`。
-- `/api/auth/login`、`/api/auth/register`、`/api/hello`、`/api/items`、`/api/items/**` 当前不需要 token；其余 `/api/**` 走 JWT 拦截器。
-- JWT 只放用户 id（`sub`）、`username`、`role`、`iat`、`exp`，不放密码哈希。
+### 分类与商品
+
+| 方法 | 路径 | 需要 token | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/categories` | 否 | 启用的分类，按 `sort_order`、`id` 升序 |
+| GET | `/api/items` | 否 | 列表、搜索、筛选、排序、分页 |
+| GET | `/api/items/{id}` | 否 | 商品详情，含公开卖家信息 `seller: {id, nickname}` |
+| POST | `/api/items/images` | 是 | `multipart/form-data` 的 `file` 字段，上传单张图片 |
+| POST | `/api/items` | 是 | 发布；卖家来自 JWT，请求体不含 `sellerId` |
+| PUT | `/api/items/{id}` | 是，仅发布者 | 修改分类、标题、描述、价格、图片；不含 `status` |
+| PATCH | `/api/items/{id}/status` | 是，仅发布者 | 请求体 `{ "status": 1 }`，1 在售、2 已售出、3 已下架 |
+| DELETE | `/api/items/{id}` | 是，仅发布者 | 逻辑删除 |
+
+`GET /api/items` 支持的查询参数：
+
+- `current` 默认 1，`size` 默认 10、范围 1～100。
+- `categoryId`、`status`、`keyword`；`keyword` 同时匹配标题和描述。
+- `minPrice`、`maxPrice`：包含边界；不能为负，且 `minPrice <= maxPrice`。
+- `sort`：`latest`（默认）、`priceAsc`、`priceDesc`；其他值返回 HTTP 400、`code=40001`。
+
+其他接口约定：
+
+- 无 token、token 格式错误、签名错误或过期：HTTP 401、`code=40100`。
+- 已登录但不是商品发布者：HTTP 403、`code=40301`；商品不存在或已删除：HTTP 404、`code=40401`。
+- `imageUrl` 只能是上传接口返回的 `/uploads/items/<uuid>.jpg|png`，且文件必须存在；编辑时不传表示保留旧图，暂不支持清空图片。
+- 上传只接受经过内容识别和解码的真实 JPEG/PNG，单张不超过 5MB；文件名使用 UUID，不使用原始文件名。
+- 卖家公开信息只包含 `id`、`nickname`，不返回密码哈希、手机号、登录名等敏感字段。
 
 ## 本地启动
 
 1. 确认本机 MySQL80 服务正在运行。
-2. 首次建库时按顺序执行 `db/schema.sql`、`db/seed.sql`。已有数据库不要重跑整份建表或种子脚本。
-3. 在 `backend/src/main/resources/application-local.properties` 配置本地连接和 JWT。该文件已被 `.gitignore` 忽略，不能提交，也不要贴到聊天里：
-
-   ```properties
-   spring.datasource.url=jdbc:mysql://localhost:3306/campus_market?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-   spring.datasource.username=campus_app
-   spring.datasource.password=<本地数据库密码>
-   spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver
-   campus.jwt.secret=<32 个随机字节的 Base64>
-   campus.jwt.expiration-seconds=7200
-   ```
-
+2. 选择数据脚本：
+   - 全新数据库：依次执行 `db/schema.sql`、`db/seed.sql`、`db/day5-demo-items.sql`。全新建库的 `schema.sql` 已有 `image_url`，不要执行一次性迁移。
+   - 已有 Day 4 数据库：先按已确认的方案执行一次 `db/day5-add-item-image.sql`，再按需执行 `db/day5-demo-items.sql`。`day5-demo-items.sql` 有同卖家同标题的防重复条件。
+   - 已有数据不要重跑整份建表或旧种子脚本。
+3. 在 `backend/src/main/resources/application-local.properties` 配置数据库连接和 JWT。该文件已被忽略，不要提交或发到聊天中。
 4. 启动后端：
 
    ```powershell
    Set-Location D:\projects\campus-market\backend
    .\mvnw.cmd spring-boot:run
-   ```
-
-5. 另开一个 PowerShell 启动前端：
-
-   ```powershell
-   Set-Location D:\projects\campus-market\frontend
-   npm install
-   npm run dev
-   ```
-
-   浏览器打开 `http://localhost:5173`。Vite 会把 `/api` 代理到 `http://localhost:8080`。
-
-## 测试
-
-```powershell
-Set-Location D:\projects\campus-market\backend
-.\mvnw.cmd test
-Set-Location D:\projects\campus-market\frontend
-npm run build
-```
-
-后端当前 15 个 JUnit 测试通过；前端以 Vite 生产构建和浏览器联调作为验收。
-
-## 说明
-
-- `campus_app` 数据库账号只有增删改查权限；`ALTER TABLE` 这类迁移由管理员账号单独执行。
-- 退出登录会清除浏览器中的 token 和用户状态；当前没有刷新 token 或服务端 token 黑名单，Day 4 不包含管理员权限系统。

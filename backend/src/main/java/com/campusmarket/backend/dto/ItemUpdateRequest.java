@@ -2,8 +2,6 @@ package com.campusmarket.backend.dto;
 
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Digits;
-import jakarta.validation.constraints.Max;
-import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
@@ -21,6 +19,17 @@ public class ItemUpdateRequest {
     @Size(max = 100, message = "title 最多 100 个字符")
     private String title;
 
+    @Size(max = 255, message = "imageUrl 最多 255 个字符")
+    private String imageUrl;
+
+    public String getImageUrl() {
+        return imageUrl;
+    }
+
+    public void setImageUrl(String imageUrl) {
+        this.imageUrl = imageUrl;
+    }
+
     @Size(max = 2000, message = "description 最多 2000 个字符")
     private String description;
 
@@ -29,10 +38,6 @@ public class ItemUpdateRequest {
     @Digits(integer = 8, fraction = 2, message = "price 最多 8 位整数和 2 位小数")
     private BigDecimal price;
 
-    @NotNull(message = "status 不能为空")
-    @Min(value = 1, message = "status 只能是 1、2、3")
-    @Max(value = 3, message = "status 只能是 1、2、3")
-    private Integer status;
 
     public Long getCategoryId() {
         return categoryId;
@@ -66,11 +71,4 @@ public class ItemUpdateRequest {
         this.price = price;
     }
 
-    public Integer getStatus() {
-        return status;
-    }
-
-    public void setStatus(Integer status) {
-        this.status = status;
-    }
 }

@@ -26,6 +26,16 @@ public class Item {
     @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private String description;
 
+    private String imageUrl;
+
+    public String getImageUrl() {
+        return imageUrl;
+    }
+
+    public void setImageUrl(String imageUrl) {
+        this.imageUrl = imageUrl;
+    }
+
     private BigDecimal price;
 
     private Integer status;

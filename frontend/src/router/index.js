@@ -4,6 +4,9 @@ import AppLayout from '../layouts/AppLayout.vue'
 import HomeView from '../views/HomeView.vue'
 import LoginView from '../views/LoginView.vue'
 import RegisterView from '../views/RegisterView.vue'
+import ItemListView from '../views/ItemListView.vue'
+import ItemDetailView from '../views/ItemDetailView.vue'
+import ItemEditorView from '../views/ItemEditorView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -23,12 +26,34 @@ const router = createRouter({
     {
       path: '/',
       component: AppLayout,
-      meta: { requiresAuth: true },
       children: [
         {
           path: '',
-          name: 'home',
+          name: 'items',
+          component: ItemListView,
+        },
+        {
+          path: 'items/new',
+          name: 'item-create',
+          component: ItemEditorView,
+          meta: { requiresAuth: true },
+        },
+        {
+          path: 'items/:id/edit',
+          name: 'item-edit',
+          component: ItemEditorView,
+          meta: { requiresAuth: true },
+        },
+        {
+          path: 'items/:id',
+          name: 'item-detail',
+          component: ItemDetailView,
+        },
+        {
+          path: 'me',
+          name: 'account',
           component: HomeView,
+          meta: { requiresAuth: true },
         },
       ],
     },
@@ -44,7 +69,7 @@ router.beforeEach((to) => {
   }
 
   if (to.meta.guestOnly && authState.token) {
-    return { name: 'home' }
+    return { name: 'items' }
   }
 })
 

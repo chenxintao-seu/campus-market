@@ -46,6 +46,7 @@ CREATE TABLE `item` (
   `category_id` BIGINT UNSIGNED NOT NULL COMMENT '所属分类，关联 category.id',
   `title` VARCHAR(100) NOT NULL COMMENT '商品标题',
   `description` TEXT NULL COMMENT '商品描述',
+  `image_url` VARCHAR(255) NULL COMMENT '商品主图的相对访问路径',
   `price` DECIMAL(10,2) NOT NULL COMMENT '售价，单位元',
   `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1在售，2已售出，3已下架',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除：0未删除，1已删除',

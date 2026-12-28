@@ -21,3 +21,7 @@ application-local*.properties
 application-local*.yml
 .env.*
 !.env.example
+
+# 本地运行时上传的图片
+backend/uploads/
+uploads/

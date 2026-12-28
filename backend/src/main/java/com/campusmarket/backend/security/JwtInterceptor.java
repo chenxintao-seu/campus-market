@@ -7,6 +7,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.method.HandlerMethod;
 
 @Component
 public class JwtInterceptor implements HandlerInterceptor {
@@ -19,10 +20,16 @@ public class JwtInterceptor implements HandlerInterceptor {
         this.jwtService = jwtService;
     }
 
+
+
     @Override
     public boolean preHandle(HttpServletRequest request,
                              HttpServletResponse response,
                              Object handler) {
+        if (handler instanceof HandlerMethod handlerMethod
+                && handlerMethod.hasMethodAnnotation(PublicEndpoint.class)) {
+            return true;
+        }//遇到 @PublicEndpoint 方法才允许不带 token
         String authorization = request.getHeader("Authorization");
 
         if (authorization == null || !authorization.startsWith(BEARER_PREFIX)) {

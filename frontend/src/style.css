@@ -44,7 +44,7 @@ body {
 }
 
 .app-content {
-  max-width: 760px;
+  max-width: 1120px;
   margin: 32px auto;
   padding: 0 16px;
 }
@@ -101,4 +101,43 @@ body {
 
 .profile-card {
   margin-bottom: 24px;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.main-nav a,
+.account-link {
+  color: #606266;
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.main-nav a:hover,
+.account-link:hover {
+  color: #409eff;
+}
+
+.account-name {
+  font-size: 14px;
+}
+
+@media (max-width: 600px) {
+  .app-header {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .account {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .app-content {
+    margin: 20px auto;
+  }
 }

@@ -8,6 +8,10 @@ import com.campusmarket.backend.dto.ItemCreateRequest;
 import com.campusmarket.backend.dto.ItemUpdateRequest;
 import com.campusmarket.backend.entity.Item;
 import com.campusmarket.backend.service.ItemService;
+import com.campusmarket.backend.dto.ItemStatusUpdateRequest;
+import com.campusmarket.backend.security.CurrentUserContext;
+import com.campusmarket.backend.security.PublicEndpoint;
+import org.springframework.web.bind.annotation.PatchMapping;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -20,7 +24,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
-
+import com.campusmarket.backend.dto.ItemDetailResponse;
+import java.math.BigDecimal;
 
 @RestController
 @RequestMapping("/api/items")
@@ -33,19 +38,20 @@ public class ItemController {
     }
 
     @PostMapping
-    @ResponseStatus(HttpStatus.CREATED)//成功返回201 Created
+    @ResponseStatus(HttpStatus.CREATED)
     public Result<Item> create(@Valid @RequestBody ItemCreateRequest request) {
-        //@RequestBody：把前端发来的JSON用Jackson转成Java对象ItemCreateRequest。
-        return Result.success(itemService.create(request));
-        //create方法在ItemServiceImpl中实现，返回一个Item对象，Spring Boot会自动把它转成JSON返回给前端。
+        Long sellerId = CurrentUserContext.require().getId();
+        return Result.success(itemService.create(request, sellerId));
     }
 
+    @PublicEndpoint
     @GetMapping("/{id}")
-    public Result<Item> getDetail(@PathVariable("id") Long id) {
-        return Result.success(itemService.getDetail(id));
+    public Result<ItemDetailResponse> getDetail(@PathVariable("id") Long id) {
+        return Result.success(itemService.getDetailView(id));
     }
 
     //GET /api/items?current=1&size=3
+    @PublicEndpoint
     @GetMapping
     public Result<PageResult<Item>> page(
             //current从?current=1取到字符串"1"Spring转成Java的long 1
@@ -53,19 +59,32 @@ public class ItemController {
             @RequestParam(name = "size", defaultValue = "10") long size,
             @RequestParam(name = "categoryId", required = false) Long categoryId,
             @RequestParam(name = "status", required = false) Integer status,
-            @RequestParam(name = "keyword", required = false) String keyword) {
-        return Result.success(itemService.page(current, size, categoryId, status, keyword));
+            @RequestParam(name = "keyword", required = false) String keyword,
+            @RequestParam(name = "minPrice", required = false) BigDecimal minPrice,
+            @RequestParam(name = "maxPrice", required = false) BigDecimal maxPrice,
+            @RequestParam(name = "sort", defaultValue = "latest") String sort) {
+        return Result.success(itemService.page(
+                current, size, categoryId, status, keyword, minPrice, maxPrice, sort));
     }
 
     @PutMapping("/{id}")
     public Result<Item> update(@PathVariable("id") Long id,
-                       @Valid @RequestBody ItemUpdateRequest request) {
-        return Result.success(itemService.update(id, request));
+                               @Valid @RequestBody ItemUpdateRequest request) {
+        Long operatorId = CurrentUserContext.require().getId();
+        return Result.success(itemService.update(id, request, operatorId));
+    }
+
+    @PatchMapping("/{id}/status")
+    public Result<Item> updateStatus(@PathVariable("id") Long id,
+                                     @Valid @RequestBody ItemStatusUpdateRequest request) {
+        Long operatorId = CurrentUserContext.require().getId();
+        return Result.success(itemService.updateStatus(id, request.getStatus(), operatorId));
     }
 
     @DeleteMapping("/{id}")
     public Result<Void> delete(@PathVariable("id") Long id) {
-        itemService.delete(id);
+        Long operatorId = CurrentUserContext.require().getId();
+        itemService.delete(id, operatorId);
         return Result.success(null);
     }
 }
