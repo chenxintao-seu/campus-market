@@ -62,4 +62,26 @@ public interface ItemMapper extends BaseMapper<Item> {
                                 @Param("sellerId") Long sellerId,
                                 @Param("onSaleStatus") int onSaleStatus,
                                 @Param("offShelfStatus") int offShelfStatus);
+
+    // 管理员只能在售/下架互转；与预约共用商品行锁，状态和关联订单必须同时满足。
+    @Update("""
+            UPDATE item i
+               SET i.status = #{newStatus}
+             WHERE i.id = #{itemId}
+               AND i.status = #{expectedStatus}
+               AND i.deleted = 0
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM trade_order o
+                    WHERE o.item_id = i.id
+                      AND o.status IN (#{pendingOrderStatus}, #{legacyOrderStatus}, #{completedOrderStatus})
+               )
+            """)
+    int updateStatusByAdminIfCurrentAndNoBlockingOrder(
+            @Param("itemId") Long itemId,
+            @Param("expectedStatus") int expectedStatus,
+            @Param("newStatus") int newStatus,
+            @Param("pendingOrderStatus") int pendingOrderStatus,
+            @Param("legacyOrderStatus") int legacyOrderStatus,
+            @Param("completedOrderStatus") int completedOrderStatus);
 }

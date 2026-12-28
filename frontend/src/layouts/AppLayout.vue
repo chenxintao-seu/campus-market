@@ -1,9 +1,24 @@
 <script setup>
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { authState, clearAuth } from '../stores/auth'
+import { refreshCurrentUser } from '../api/user'
 
 const router = useRouter()
+const verifiedAdmin = ref(false)
+const isAdmin = computed(() => Boolean(authState.token) && verifiedAdmin.value)
+
+onMounted(async () => {
+  if (!authState.token) return
+  try {
+    const currentUser = await refreshCurrentUser()
+    verifiedAdmin.value = currentUser.role === 'ADMIN'
+  } catch {
+    // 401 已由 http 拦截器统一跳转登录；其他错误下不显示管理员入口。
+    verifiedAdmin.value = false
+  }
+})
 
 function logout() {
   clearAuth()
@@ -21,6 +36,7 @@ function logout() {
           <router-link to="/">逛商品</router-link>
           <router-link :to="{ name: 'item-create' }">发布商品</router-link>
           <template v-if="authState.token">
+            <router-link v-if="isAdmin" :to="{ name: 'admin' }">管理后台</router-link>
             <router-link :to="{ name: 'my-favorites' }">我的收藏</router-link>
             <router-link :to="{ name: 'my-orders' }">我的预约</router-link>
             <router-link :to="{ name: 'my-items' }">我的发布</router-link>
