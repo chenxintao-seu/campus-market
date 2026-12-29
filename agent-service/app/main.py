@@ -1,13 +1,32 @@
 """CampusTrade agent-service 入口。"""
-from fastapi import FastAPI
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import agent as agent_module
+from . import session_api, session_store
+from .auth import AuthenticatedUser, get_current_user
+from .session_store import init_db
 
-app = FastAPI(title="CampusTrade Agent Service", version="0.1.0")
+#用 FastAPI 的 lifespan 在启动时调用 init_db()，再挂载路由。
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    init_db()
+    agent_module.start_agent()
+    try:
+        yield
+    finally:
+        agent_module.close_agent()
+
+
+app = FastAPI(title="CampusTrade Agent Service", version="0.1.0", lifespan=lifespan)
+app.include_router(session_api.router)
 
 
 class ChatRequest(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=64)
     message: str = Field(..., min_length=1, max_length=2000)
 
 
@@ -46,17 +65,33 @@ def _friendly_error(err: Exception) -> str:
 
 
 @app.post("/api/agent/chat")
-def chat(req: ChatRequest) -> dict:
+def chat(
+    req: ChatRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
     msg = req.message.strip()
     if not msg:
         return {"answer": "请先输入要咨询的问题。", "tool_trace": []}
 
+    if session_store.get_conversation(current_user.user_id, req.conversation_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    thread_config = {"configurable": {"thread_id": req.conversation_id}}
+    previous_count = 0
     try:
-        graph = agent_module.get_agent()
-        result = graph.invoke({"messages": [{"role": "user", "content": msg}]})
+        with agent_module.chat_lock:
+            graph = agent_module.get_agent()
+            before = graph.get_state(thread_config)
+            previous_count = len((before.values or {}).get("messages", []))
+            result = graph.invoke(
+                {"messages": [{"role": "user", "content": msg}]},
+                thread_config,
+            )
     except Exception as e:
         return {"answer": _friendly_error(e), "tool_trace": []}
 
-    messages = result.get("messages", [])
-    answer, trace = agent_module.extract_answer_and_trace(messages)
+    # 启用 checkpointer 后 result 是整条线程；只截取本轮新增消息来生成 tool_trace。
+    new_messages = result.get("messages", [])[previous_count:]
+    answer, trace = agent_module.extract_answer_and_trace(new_messages)
+    session_store.touch_conversation(current_user.user_id, req.conversation_id)
     return {"answer": answer or "抱歉，没有生成回复。", "tool_trace": trace}

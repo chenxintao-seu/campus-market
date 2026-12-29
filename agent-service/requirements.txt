@@ -11,7 +11,13 @@ httpx>=0.27,<1.0
 # Load config from .env
 python-dotenv>=1.0,<2.0
 
+# D9: 验证 Spring Boot 签发的 HS256 JWT（与 .venv 已安装版本一致）
+PyJWT==2.15.1
+
 # LangChain v1: create_agent + OpenAI-compatible ChatModel
 # langchain-core is installed automatically by langchain
 langchain>=1.0,<2.0
 langchain-openai>=1.0,<2.0
+
+# D9: 官方 SQLite checkpointer（与 .venv 已安装版本一致）
+langgraph-checkpoint-sqlite==3.2.0

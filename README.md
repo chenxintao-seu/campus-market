@@ -1,6 +1,6 @@
 # CampusTrade 校园二手交易平台
 
-> site-v1.0 交付初稿。范围为注册登录、商品发布与图片、搜索、收藏、预约成交闭环，以及 site-v1.0 新增的最小管理员能力。
+> 商城本体 site-v1.0 交付初稿：注册登录、商品发布与图片、搜索、收藏、预约成交闭环，以及 site-v1.0 最小管理员能力。Day 8–9 的独立 agent-service 见第 15 节，不改变商城后端/前端/数据库结构。
 > 本地地址：前端 `http://localhost:5173/`，后端 `http://localhost:8080/`。本稿不包含任何真实密码、密码哈希、JWT 或数据库密钥。
 
 ## 1. 功能范围
@@ -39,13 +39,14 @@
 - 管理员可对未删除商品执行 `1 在售 ↔ 3 已下架`，不能编辑、删除、改价、改卖家或操作订单。
 - `4 已预约`、`2 已售出` 只读；存在 `PENDING(0)`、历史待交付 `(1)` 或 `COMPLETED(2)` 订单时，两种上下架方向都拒绝。
 
-本次冻结的商城功能到以上范围为止；不做真实支付、评论、管理图表、Agent、Redis、定时任务等。
+- 本次冻结的商城功能到以上范围为止；不含真实支付、评论、管理图表、Redis、定时任务等。独立只读 Agent 在 agent-service（见第 15 节），不属于冻结的商城本体。
 
 ## 2. 技术栈
 
 | 层 | 实际使用 |
 | --- | --- |
 | 后端 | Java 17 编译目标、Spring Boot 3.5.16、Maven Wrapper 3.10.2、Maven 3.10.2 |
+| Agent 服务 | Python 3.12.2、FastAPI 0.169.1、LangChain 1.7.1、LangGraph 1.3.6、langgraph-checkpoint-sqlite 3.2.0、PyJWT 2.15.1（独立目录，见第 15 节） |
 | 持久层 | MyBatis-Plus 3.5.19、MySQL 8.0.41（InnoDB、utf8mb4） |
 | 安全 | JJWT 0.13.0、spring-security-crypto（BCrypt）；自定义 JWT/管理员拦截器，未引入完整 Spring Security |
 | 前端 | Vue 3.5.48、Vite 8.4.6、Element Plus 2.14.10、Axios 1.23.0、Vue Router 4.6.5 |
@@ -83,6 +84,7 @@ D:\projects\campus-market
 ├─ db\                              SQL 建表、一次性迁移、演示种子
 ├─ uploads\items\                   本地上传图片，被 Git 忽略
 ├─ api\                             Day 2 历史 Postman 集合（不代表完整 v1.0 API）
+├─ agent-service\                   独立只读 Agent（FastAPI，见第 15 节）
 └─ README.md                        本文件
 ```
 
@@ -344,91 +346,211 @@ npm.cmd run build
 - 后端 `mvnw.cmd package` 与前端 `npm run build` 均成功；构建警告、未做事项和验收结果以最终报告如实记录，未通过项优先修复。
 
 
-## 15. agent-service（Day 8 独立 Agent 服务）
+## 15. agent-service（Day 8–9：独立只读 Agent 与持久化多轮会话）
 
-> 独立于后端/前端的新服务，只读调用 Spring Boot 公开接口；不修改商城业务、数据库结构或前端。
+> 独立于商城后端/前端：只读调用 Spring Boot 公开接口，不改商城业务表结构、后端控制器或前端。
+> Day 8 交付单轮商品查询 Agent；Day 9 增加 JWT 身份、按用户隔离的会话元数据、LangGraph SQLite checkpointer、取历史接口和简单上下文裁剪。
+> **Agent 永远只读**：不开放发布、图片、收藏、预约、取消、确认或管理员写操作。
 
-### 15.1 功能
+### 15.1 功能与边界
 
-- `GET /health`：健康检查。
-- `POST /api/agent/chat`：单轮对话，请求体 `{"message":"..."}`，返回 `{"answer":"...","tool_trace":[...]}`。
-- 两个只读工具：`search_items`（搜索商品）、`get_item_detail`（商品详情），通过 HTTP 调用 `/api/items`、`/api/items/{id}`。
-- 不开放任何写操作（发布/收藏/预约/管理）；不做会话持久化、登录接入、RAG、流式。
+- `GET /health`：公开健康检查。
+- JWT Bearer 鉴权：用与 Spring Boot 共享的 HS256 密钥本地验签，只从已验签 token 的 `sub`、`username` 取身份；不信任请求体 `user_id` 或 `X-User-Id`。
+- 会话元数据（SQLite）：创建、按当前用户列列表、重命名、删除；所有读写都把 `user_id` 写进 SQL 的 WHERE 条件。别人的会话与不存在的会话统一 404。
+- LangGraph 持久化多轮：`conversation_id` 就是 `thread_id`；同一个 id 连续聊天可看到前文，换 id 从空状态开始；重启 Uvicorn 后状态仍在 SQLite。
+- 取历史：`GET /api/agent/conversations/{conversation_id}/messages` 返回完整可见的 user/assistant 文本，不返回工具调用/结果等内部消息。
+- 上下文裁剪：每次模型调用只带最近若干个**完整对话轮次**（默认 `CONTEXT_MAX_MESSAGES=12` 条消息）；只改本次模型请求，不删 SQLite 里的完整历史。
+- 两个只读工具保持不变：`search_items`、`get_item_detail`，通过 HTTP 调 Spring Boot 公开的 `/api/items`、`/api/items/{id}`。
+- 不做：RAG、写工具/HITL、前端、流式、摘要系统、Redis/Postgres。商城代码和业务数据库结构仍冻结。
+
+**接口变化**：`POST /api/agent/chat` 现在必须传 `conversation_id`；只有 `{"message":"..."}` 的旧 D8 请求体会得到 422。
 
 ### 15.2 目录
 
 ```text
 agent-service\
 ├─ app\
-│  ├─ main.py       FastAPI 入口（/health、/api/agent/chat）
-│  ├─ config.py     读取 .env
-│  ├─ llm.py        OpenAI 兼容 ChatModel
-│  ├─ tools.py      两个只读工具
-│  └─ agent.py      create_agent 组装 Agent
+│  ├─ main.py             FastAPI 入口：/health、/api/agent/chat、lifespan
+│  ├─ config.py           读取 .env；校验 JWT 密钥、DB 路径、上下文上限
+│  ├─ auth.py             PyJWT 验签 + FastAPI 登录依赖
+│  ├─ session_store.py    conversations 表的参数化 SQL 与 owner 限定 CRUD
+│  ├─ session_api.py      会话创建/列表/改名/删除/取历史 API
+│  ├─ agent.py            create_agent + SqliteSaver + 裁剪中间件 + 可见历史
+│  ├─ llm.py              OpenAI 兼容 ChatModel
+│  └─ tools.py            两个只读商品工具
+├─ data\agent.sqlite3     本地生成，含 conversations/checkpoints/writes，被 Git 忽略
+├─ check_model.py         模型连通与错误分类
+├─ check_tools.py         两个工具的空结果/有结果/存在/不存在
+├─ check_auth.py          JWT 验签、401、身份只来自 token
+├─ check_sessions.py      SQLite 元数据 CRUD 与归属隔离
+├─ check_sessions_api.py  会话元数据 API 自检
+├─ check_chat_memory.py   同会话多轮、工具轨迹、lifespan 重开后恢复
+├─ check_history_trim.py  历史接口、可见内容、只裁剪模型请求
+├─ check_real_memory.py   真实 DeepSeek：记住代号→重开 lifespan→复述
+├─ check_d9_e2e.py        真实 JWT/网络/Uvicorn 进程重启的完整验收
 ├─ requirements.txt
 ├─ .env.example
-├─ .gitignore
-└─ check_model.py / check_tools.py
+└─ .gitignore
 ```
 
-### 15.3 环境准备
+### 15.3 环境与依赖
 
-- Python 3.11/3.12；本机用 `py -3.12`（不要用全局 `python`，它可能是 3.10）。
-- 首次创建虚拟环境并安装依赖：
+- 使用项目独立虚拟环境 `agent-service\.venv` 的 Python 3.12.2；不要用全局 `python`。
+- 本机实际安装的关键版本：FastAPI 0.169.1、uvicorn 0.58.0、httpx 0.29.0、python-dotenv 1.2.5、LangChain 1.7.1、langchain-openai 1.8.11、LangGraph 1.3.6、langgraph-checkpoint 4.4.2、**langgraph-checkpoint-sqlite 3.2.0**、**PyJWT 2.15.1**。
+- 首次安装（依赖已装好时无需重跑）：
 
 ```powershell
 Set-Location D:\projects\campus-market\agent-service
-py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-- 若 PyPI 下载慢/失败，改用镜像：`.\.venv\Scripts\python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/`。
+- 不引入 Redis/Postgres；SQLite 是 Python 自带，官方 SQLite saver 另装有 `aiosqlite`、`sqlite-vec` 传递依赖。
 
-### 15.4 环境变量
+### 15.4 环境变量（只放本地 `.env`，绝不提交）
 
-复制 `.env.example` 为 `.env` 并填写（`.env` 被忽略，绝不提交）：
+参考 [.env.example](agent-service/.env.example) 的占位符填写本地 `.env`；不要写进 README、Prompt、日志或聊天。至少包括：
 
-```bash
-OPENAI_API_KEY=<你的 OpenAI 兼容服务密钥>
-OPENAI_BASE_URL=<服务地址，例如 https://api.deepseek.com>
-OPENAI_MODEL=<模型名，例如 deepseek-v4-flash>
+```text
+OPENAI_API_KEY=<你的模型服务密钥>
+OPENAI_BASE_URL=<OpenAI 兼容地址>
+OPENAI_MODEL=<支持工具调用的模型名；本机用 deepseek-v4-flash>
 OPENAI_TIMEOUT=60
 BACKEND_BASE_URL=http://localhost:8080
+JWT_SECRET_BASE64=<与后端 campus.jwt.secret 相同的 Base64 原值>
+AGENT_DB_PATH=data/agent.sqlite3
+CONTEXT_MAX_MESSAGES=12
 ```
+
+- `JWT_SECRET_BASE64` 必须与 `backend/src/main/resources/application-local.properties` 的 `campus.jwt.secret` 相同，Base64 解码后必须是 32 字节；算法固定校验 HS256，不采用 token 自称的 alg。
+- 轮换共享 JWT 密钥时，**两边同时改并重启相关服务**；只改一边会导致所有登录 token 401。旧 token 到期前仍是有效签名，本地验签不回查账号状态（与后端普通接口的无状态 JWT 相同）。
+- `AGENT_DB_PATH` 相对路径相对 `agent-service` 解析，默认 `data/agent.sqlite3`。`data/` 被忽略，不要提交数据库、WAL/SHM 文件。
+- `CONTEXT_MAX_MESSAGES` 必须是正整数，默认 12 条消息；只控制送给模型的最近上下文，不删库里的历史。
 
 ### 15.5 启动
 
-先启动后端（工具依赖它）：
+先确保 MySQL80 运行，再启动商城后端（工具依赖它）：
 
 ```powershell
+Get-Service MySQL80
 Set-Location D:\projects\campus-market\backend
 .\mvnw.cmd spring-boot:run
 ```
 
-再启动 agent-service（另开窗口）：
+另开一个 PowerShell 启动 agent-service（**单 worker**）：
 
 ```powershell
 Set-Location D:\projects\campus-market\agent-service
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 15.6 调用示例
+打开 `http://127.0.0.1:8000/health` 应返回 200。FastAPI 的 lifespan 在启动时执行 `init_db()` 并打开 `SqliteSaver` 连接；退出时关闭连接。不要用多个 Uvicorn worker：当前用进程内 `chat_lock` 串行执行聊天和删除，跨进程不具备该锁。
+
+### 15.6 接口速查
+
+除 `GET /health` 外，下面接口都需要请求头 `Authorization: Bearer <token>`（token 由 Spring Boot 的 `/api/auth/login` 返回）。没有/无效/过期 token 统一 401；不存在或不是当前用户的会话统一 **404**，不泄露别人的 `conversation_id`。
+
+| 方法 | 路径 | 请求/说明 | 成功 |
+|---|---|---|---|
+| GET | `/health` | 公开 | 200 |
+| POST | `/api/agent/conversations` | body 可空或 `{"title":"..."}`；省略标题默认“新会话” | 201 |
+| GET | `/api/agent/conversations` | 只列自己的会话，最近更新在前 | 200 |
+| PATCH | `/api/agent/conversations/{conversation_id}` | body `{"title":"新标题"}` | 200 |
+| DELETE | `/api/agent/conversations/{conversation_id}` | 同时清 checkpointer 的状态 | 204（空 body） |
+| GET | `/api/agent/conversations/{conversation_id}/messages` | 返回完整可见历史（只含 user/assistant） | 200 |
+| POST | `/api/agent/chat` | body `{"conversation_id":"...","message":"..."}` | 200 |
+
+会话对象字段：`conversation_id`（32 位十六进制 UUID）、`title`、`created_at`、`updated_at`（UTC ISO 字符串）。列表返回 `{"conversations":[...]}`；历史返回 `{"conversation_id":"...","messages":[{"role":"user|assistant","content":"..."}]}`。
+
+聊天返回 `{"answer":"...","tool_trace":[...]}`。`tool_trace` 只含**本轮**工具名、参数和结果摘要，不含 token、Prompt 或思维链。合法会话的 **首次成功模型返回之后**会更新 `updated_at`。没有带 `conversation_id` 的旧请求体 → 422；空/超长标题 → 400/422。
+
+### 15.7 调用示例（PowerShell）
+
+先拿真实登录 token，再用它操作会话。不要把 `$token` 或密码打印到屏幕/日志；示例里的账号和密码是占位符。
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/agent/chat -ContentType 'application/json' -Body '{"message":"hello"}'
+$api = 'http://127.0.0.1:8000'
+$login = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/api/auth/login' -ContentType 'application/json; charset=utf-8' -Body (ConvertTo-Json @{ username = '<你的用户名>'; password = '<你的密码>' })
+$token = $login.data.token
+$headers = @{ Authorization = "Bearer $token" }
+
+$conv = Invoke-RestMethod -Method Post -Uri "$api/api/agent/conversations" -Headers $headers -ContentType 'application/json; charset=utf-8' -Body (ConvertTo-Json @{ title = 'D9 验收' })
+$cid = $conv.conversation_id
+$chat = ConvertTo-Json @{ conversation_id = $cid; message = '500 元内的在售商品有哪些？' }
+$reply = Invoke-RestMethod -Method Post -Uri "$api/api/agent/chat" -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $chat
+$reply.answer
+$reply.tool_trace
+
+# 同一个 $cid 再问一次才会带上上文；换一个 conversation_id 就是新会话。
+$history = Invoke-RestMethod -Method Get -Uri "$api/api/agent/conversations/$cid/messages" -Headers $headers
+$history.messages
 ```
 
-### 15.7 验收命令
+如果 PowerShell 的 JSON/UTF-8 引号导致 422 或乱码，优先看请求体是否发送成了合法 JSON；也可以直接用第 15.9 节的 Python 自检脚本，它们使用 httpx 并已做转义。
 
-- `.\.venv\Scripts\python.exe check_model.py`：验证模型连通（区分缺变量/鉴权失败/模型名错误/超时/网络失败）。
-- `.\.venv\Scripts\python.exe check_tools.py`：验证两个只读工具（含空结果、存在、不存在分支）。
+### 15.8 持久化、归属与裁剪是怎么工作的
 
-### 15.8 常见错误
+**两张职责不同的东西，一个 SQLite 文件**（默认 `data/agent.sqlite3`）：
+
+| 表 | 归属 | 内容 |
+|---|---|---|
+| `conversations` | 第 2 步自建元数据表 | id、user_id、title、created_at、updated_at；索引 (user_id, updated_at DESC) |
+| `checkpoints` / `writes` | 官方 SqliteSaver 3.2.0 自建 | 每个 thread 的图状态快照和待写数据 |
+
+- `conversation_id = thread_id`：发送时把 `{"configurable":{"thread_id": conversation_id}}` 传给 `graph.invoke(...)`；LangGraph 从 checkpointer 读同一线程旧状态，追加新消息，再把每步状态存回 SQLite。服务重启只是新进程重新打开同一个文件。
+- **每一步先做归属校验**：先用 `current_user.user_id` 查 `conversations WHERE id=? AND user_id=?`，查不到就直接 404，不执行图。B 即使知道 A 的 `conversation_id`，也读不到、改不了、删不了、写不进。
+- **删除会话**：在 `chat_lock` 内先验证 owner，再调用 `SqliteSaver.delete_thread()` 删除 `checkpoints` / `writes`，最后删 `conversations` 行；避免删除元数据后还留聊天内容。
+- **JWT 身份**：`app/auth.py` 用共享密钥验签并强制 `exp`、`iat`、`sub`、`username`；`sub` 必须是正整数。`role` 不作为 Agent 授权依据（Agent 没有写/管理能力）。token 不放进模型消息、Prompt、日志或 `tool_trace`。
+- **上下文裁剪**：`@wrap_model_call` 中间件在每次模型调用前用 `request.override(messages=...)` 生成临时请求。它从最新 `HumanMessage` 开始按**完整轮次**往前保留，放不下整轮就跳过旧轮；最新一轮就算超过上限也完整保留，绝不产生孤立的 `ToolMessage`。完整状态仍在 `checkpoints` 中，历史接口仍返回所有可见轮次。
+- **取舍**：模型可能忘记较早内容（不会做摘要）；当前没有分页或摘要系统。这是 Day 9 的明确边界。
+- **重新初始化的安全性**：`init_db()` 使用 `CREATE TABLE IF NOT EXISTS`，重复启动不删数据；SQLite 用 WAL；`chat_lock` 使本地单 worker 的聊天/删除串行。
+
+### 15.9 验收命令
+
+都在 `D:\projects\campus-market\agent-service` 下用虚拟环境 Python 运行；先 `chcp 65001`、`$env:PYTHONUTF8='1'` 可让中文输出正常。
+
+```powershell
+Set-Location D:\projects\campus-market\agent-service
+chcp 65001 | Out-Null
+$env:PYTHONUTF8 = '1'
+$py = '.\.venv\Scripts\python.exe'
+```
+
+| 命令 | 验证内容 | 运行条件 |
+|---|---|---|
+| `& $py check_model.py` | 模型连通并区分配置/鉴权/模型名/超时错误 | 需要模型网络 |
+| `& $py check_tools.py` | 两个只读工具的正常/空/不存在分支 | 需要 Spring Boot 8080 |
+| `& $py check_auth.py` | 验签、过期/篡改/错密钥/缺 claim →401；身份只来自 token | 不需要模型或后端 |
+| `& $py check_sessions.py` | SQLite 元数据 CRUD、归属隔离、重初始化不丢数据 | 不需要模型或后端 |
+| `& $py check_sessions_api.py` | 会话 API 的 401、201、204、404 与交叉用户 | 不需要模型或后端 |
+| `& $py check_chat_memory.py` | 同会话多轮、lifespan 重开恢复、本轮 tool_trace、历史可见性 | 确定性假模型，不联网 |
+| `& $py check_history_trim.py` | 完整轮次裁剪、保留工具配对、历史不丢、历史接口 | 确定性假模型，不联网 |
+| `& $py check_real_memory.py` | 真实 DeepSeek 记住代号→重开 lifespan→复述 | 真实模型，不需要后端 |
+| `& $py check_d9_e2e.py` | 真实 Spring Boot 注册/登录 JWT、401、跨用户、真工具、真模型、**杀进程并重启 Uvicorn**、历史、清理 | **MySQL80 Running、Spring Boot 8080 已启动、8000 空闲** |
+
+- 本次 D9 完成时实测：`check_d9_e2e.py` 通过 **46 项**，退出码 0；`check_chat_memory.py` 通过 33 项；`check_history_trim.py` 通过 25 项；`check_sessions.py` 26 项；`check_sessions_api.py` 32 项；`check_auth.py`、`check_real_memory.py`、`pip check` 均退出码 0。
+- `check_d9_e2e.py` 自己启动、终止并重启 127.0.0.1:8000 的 Uvicorn，并验证旧/新 PID 不同、端口在停止后真正关闭；运行前不要占用 8000。它会通过 Spring Boot 注册两个随机测试账号并删除自己创建的会话；**没有删除用户接口，测试账号会留在数据库**（用户名以 `d9e2e_a_` / `d9e2e_b_` 开头）。
+- 真实商品数据变化时，`check_d9_e2e.py` 会从真实 `/api/items` 计算 500 元内候选的最低价，不写死答案；若没有候选或服务未就绪，会明确失败。
+
+### 15.10 常见错误
 
 | 现象 | 处理 |
-| --- | --- |
-| 缺 `OPENAI_*` 变量 | 配置 `.env`，并确认在 agent-service 目录启动 |
-| 鉴权失败 401/403 | `OPENAI_API_KEY` 错误 |
-| 模型名错误 404 | `OPENAI_MODEL` 不对；DeepSeek 旧名 `deepseek-chat`/`deepseek-reasoner` 已停用，用 `deepseek-v4-flash`/`deepseek-v4-pro` |
-| 连不上后端 | Spring Boot 未启动，或 `BACKEND_BASE_URL` 不对 |
-| `java -jar` 报 `campus.jwt.secret` 解析失败 | JAR 有意排除本地密钥配置，改用 `.\mvnw.cmd spring-boot:run` |
+|---|---|
+| 缺 `OPENAI_*` 变量 / `JWT_SECRET_BASE64` 配置错 | 在 `agent-service\.env` 按 `.env.example` 填写；JWT Base64 要与后端相同且解码 32 字节；在 agent-service 目录启动 |
+| 模型调用 401/403、404 或超时 | `OPENAI_API_KEY`、模型名、网络分别检查；本机模型是 `deepseek-v4-flash`（旧 `deepseek-chat` 已停用） |
+| Agent 返回 401 | 带上 `Authorization: Bearer <token>`；token 要由当前后端的登录接口返回且未过期/未在密钥轮换前签发；不要把 token 打进日志或 Prompt |
+| 会话/历史/聊天返回 404 | `conversation_id` 不存在或不属于当前登录用户；这是有意不区分，别去查别人的 id |
+| 聊天返回 422 | 旧请求体只有 `message`；现在必须带 `conversation_id`。PATCH 必须有非空 title |
+| 工具回答“查询失败：连不上后端” | 启动 Spring Boot 并确认 `GET /api/categories` 是 200；检查 MySQL80 是否 Running |
+| `database is locked` / 重启状态异常 | 只跑一个 Uvicorn worker，先停另一个占 8000 的进程；不要用多 worker 共享本地 SqliteSaver 的文件锁假设 |
+| 模型“忘了”较早的内容 | 先看 `CONTEXT_MAX_MESSAGES` 默认 12 条只发送最近完整轮次；完整历史和 `/messages` 仍保留。需要记住更多可调大配置，但会增加 token 消耗 |
+| `check_d9_e2e.py` 报 PRECONDITION | 8080 后端/MySQL 未就绪，或 8000 被已有 Uvicorn 占用；先启动 Spring Boot、停旧 Uvicorn 再跑 |
+| 多轮状态看起来丢失 | 用同一个 `conversation_id` 才会续聊；新 id 是全新会话。重启后仍丢失再看 `data\agent.sqlite3` 是否被替换/删了 |
+
+### 15.11 已知限制
+
+- 不做 RAG、写工具/HITL、前端、流式；不实现摘要系统，裁剪只保留最近完整轮次。
+- 本地 HS256 验签不回查数据库中的用户/角色/停用状态；token 在 `exp` 前一直有效。若以后需要吊销，需加回查或 token 版本。
+- 进程内 `chat_lock` 只适合本地单 worker；SQLite 官方 `SqliteSaver` 也是轻量同步方案，不适配多实例/高并发。
+- 历史接口目前一次返回全部可见 user/assistant 文本，没有分页。
+- `check_d9_e2e.py` 的验收账号留在业务库（无用户删除 API）；它只删除自己创建的会话和 checkpoint。
+- 以前的 D8 单轮 `{"message":"..."}` 调用方式已升级为必须带 `conversation_id`，旧客户端需要跟着改。
