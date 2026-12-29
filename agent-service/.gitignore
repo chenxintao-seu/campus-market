@@ -17,3 +17,6 @@ venv/
 
 # D9 本地 SQLite 数据（含 WAL/SHM 临时文件，绝不提交）
 data/
+
+# D10 本地 RAG 生成的 Chroma 向量库（重建会覆盖，绝不提交）
+chroma/

@@ -21,3 +21,7 @@ langchain-openai>=1.0,<2.0
 
 # D9: 官方 SQLite checkpointer（与 .venv 已安装版本一致）
 langgraph-checkpoint-sqlite==3.2.0
+
+# 本地 RAG：Chroma 持久化向量库 + FastEmbed（ONNX）中文 embedding
+chromadb==1.5.9
+fastembed==0.10.0
