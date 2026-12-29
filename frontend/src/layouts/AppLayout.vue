@@ -3,7 +3,9 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { authState, clearAuth } from '../stores/auth'
+import { assistantState } from '../stores/assistant'
 import { refreshCurrentUser } from '../api/user'
+import AssistantDrawer from '../components/AssistantDrawer.vue'
 
 const router = useRouter()
 const verifiedAdmin = ref(false)
@@ -21,6 +23,7 @@ onMounted(async () => {
 })
 
 function logout() {
+  assistantState.open = false
   clearAuth()
   ElMessage.success('已退出登录')
   router.replace({ name: 'items' })
@@ -60,5 +63,7 @@ function logout() {
     <main class="app-content">
       <router-view />
     </main>
+
+    <AssistantDrawer />
   </div>
 </template>

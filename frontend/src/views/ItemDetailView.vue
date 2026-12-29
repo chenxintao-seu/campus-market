@@ -1,11 +1,12 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import http from '../api/http'
 import { getBackendErrorMessage } from '../utils/error'
 import { formatPrice, itemStatusMeta } from '../utils/item'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { authState } from '../stores/auth'
+import { clearAssistantContext, openAssistantWithItem } from '../stores/assistant'
 
 const route = useRoute()
 const router = useRouter()
@@ -105,14 +106,29 @@ async function loadDetailWithOptions(id, { clear = true } = {}) {
 
 watch(
   () => route.params.id,
-  (id) => {
+  (id, oldId) => {
+    if (oldId !== undefined && id !== oldId) clearAssistantContext()
     loadDetail(id)
   },
   { immediate: true },
 )
 
+onBeforeUnmount(() => {
+  clearAssistantContext()
+})
+
 function backToList() {
   router.push({ name: 'items' })
+}
+
+function askAssistant() {
+  if (!item.value) return
+  if (!authState.token) {
+    ElMessage.info('请先登录，再使用交易助手')
+    router.push(loginTarget.value)
+    return
+  }
+  openAssistantWithItem({ id: item.value.id, title: item.value.title })
 }
 
 function goEdit() {
@@ -252,6 +268,13 @@ async function confirmReservation() {
   <section v-loading="loading" class="detail-page">
     <div class="detail-top">
       <el-button link type="primary" @click="backToList">← 返回商品列表</el-button>
+      <el-button
+        v-if="item"
+        type="primary"
+        plain
+        title="向交易助手询问当前商品"
+        @click="askAssistant"
+      >问助手</el-button>
     </div>
 
     <el-alert
@@ -465,6 +488,11 @@ async function confirmReservation() {
 }
 
 .detail-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-bottom: 16px;
 }
 

@@ -1,8 +1,8 @@
 <script setup>
-import { reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import http from '../api/http'
+import http, { AUTH_NOTICE_KEY } from '../api/http'
 import { setAuth } from '../stores/auth'
 import { getBackendErrorMessage } from '../utils/error'
 
@@ -15,6 +15,18 @@ const form = reactive({
 })
 const submitting = ref(false)
 const errorMessage = ref('')
+
+onMounted(() => {
+  try {
+    const notice = sessionStorage.getItem(AUTH_NOTICE_KEY)
+    if (notice) {
+      sessionStorage.removeItem(AUTH_NOTICE_KEY)
+      ElMessage.warning(notice)
+    }
+  } catch {
+    // sessionStorage 不可用时忽略，不影响登录。
+  }
+})
 
 async function handleLogin() {
   if (submitting.value) return

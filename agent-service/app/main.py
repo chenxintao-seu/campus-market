@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from . import agent as agent_module
 from . import session_api, session_store
+from . import tools as tools_module
 from .auth import AuthenticatedUser, get_current_user
 from .session_store import init_db
 
@@ -28,6 +29,7 @@ app.include_router(session_api.router)
 class ChatRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1, max_length=64)
     message: str = Field(..., min_length=1, max_length=2000)
+    item_id: int | None = Field(default=None, ge=1)
 
 
 @app.get("/health")
@@ -64,20 +66,37 @@ def _friendly_error(err: Exception) -> str:
     return "服务内部错误，请稍后重试。"
 
 
+def _empty_evidence_answer(answer: str) -> dict:
+    return {"answer": answer, "tool_trace": [], "sources": [], "items": []}
+
+
 @app.post("/api/agent/chat")
 def chat(
     req: ChatRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     msg = req.message.strip()
-    if not msg:
-        return {"answer": "请先输入要咨询的问题。", "tool_trace": []}
-
     if session_store.get_conversation(current_user.user_id, req.conversation_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")
 
+    page_context = None
+    if req.item_id is not None:
+        try:
+            page_item = tools_module.fetch_public_item(req.item_id)
+        except tools_module.PublicItemNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except tools_module.PublicItemError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        page_context = tools_module.build_page_context(page_item)
+
+    if not msg:
+        return _empty_evidence_answer("请先输入要咨询的问题。")
+
     thread_config = {"configurable": {"thread_id": req.conversation_id}}
     previous_count = 0
+    invoke_kwargs = {}
+    if page_context:
+        invoke_kwargs["context"] = {"page_context": page_context}
     try:
         with agent_module.chat_lock:
             graph = agent_module.get_agent()
@@ -86,12 +105,18 @@ def chat(
             result = graph.invoke(
                 {"messages": [{"role": "user", "content": msg}]},
                 thread_config,
+                **invoke_kwargs,
             )
     except Exception as e:
-        return {"answer": _friendly_error(e), "tool_trace": []}
+        return _empty_evidence_answer(_friendly_error(e))
 
     # 启用 checkpointer 后 result 是整条线程；只截取本轮新增消息来生成 tool_trace。
     new_messages = result.get("messages", [])[previous_count:]
-    answer, trace = agent_module.extract_answer_and_trace(new_messages)
+    turn = agent_module.extract_turn_evidence(new_messages)
     session_store.touch_conversation(current_user.user_id, req.conversation_id)
-    return {"answer": answer or "抱歉，没有生成回复。", "tool_trace": trace}
+    return {
+        "answer": turn["answer"] or "抱歉，没有生成回复。",
+        "tool_trace": turn["tool_trace"],
+        "sources": turn["sources"],
+        "items": turn["items"],
+    }

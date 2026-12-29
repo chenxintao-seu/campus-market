@@ -34,6 +34,9 @@ class ConversationListResponse(BaseModel):
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    tool_trace: list[dict] | None = None
+    sources: list[dict] | None = None
+    items: list[dict] | None = None
 
 
 class ConversationHistoryResponse(BaseModel):
@@ -81,12 +84,22 @@ def list_conversations(current_user: CurrentUser) -> ConversationListResponse:
     return ConversationListResponse(conversations=[_to_response(row) for row in rows])
 
 #取自己某个会话的完整可见历史；不是自己的会话与不存在一样返回404
-@router.get("/{conversation_id}/messages", response_model=ConversationHistoryResponse)
-def get_history(conversation_id: str, current_user: CurrentUser) -> ConversationHistoryResponse:
+@router.get(
+    "/{conversation_id}/messages",
+    response_model=ConversationHistoryResponse,
+    response_model_exclude_unset=True,
+)
+def get_history(
+    conversation_id: str,
+    current_user: CurrentUser,
+    include_evidence: bool = False,
+) -> ConversationHistoryResponse:
     if session_store.get_conversation(current_user.user_id, conversation_id) is None:
         raise _not_found()
     with agent_module.chat_lock:
-        history = agent_module.get_visible_history(conversation_id)
+        history = agent_module.get_visible_history(
+            conversation_id, include_evidence=include_evidence
+        )
     return ConversationHistoryResponse(
         conversation_id=conversation_id,
         messages=[HistoryMessage(**item) for item in history],

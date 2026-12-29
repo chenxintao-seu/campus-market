@@ -1,10 +1,11 @@
 """创建带 SQLite 持久化 checkpointer 的工具调用 Agent。"""
+import json
 import threading
 from contextlib import ExitStack
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import wrap_model_call
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from . import config
@@ -60,8 +61,19 @@ def trim_messages_for_model(messages: list, max_messages: int | None = None) -> 
 
 @wrap_model_call
 def trim_context(request, handler):
-    """只改本次模型请求的 messages；checkpointer 保存在 SQLite 中的完整状态不变。"""
-    return handler(request.override(messages=trim_messages_for_model(request.messages)))
+    """只改本次模型请求：裁剪 messages，并按需临时加入页面商品上下文。"""
+    updates = {"messages": trim_messages_for_model(request.messages)}
+    context = getattr(request.runtime, "context", None)
+    page_context = context.get("page_context") if isinstance(context, dict) else None
+    if isinstance(page_context, str) and page_context.strip():
+        system_message = request.system_message
+        base_prompt = str(system_message.content) if system_message is not None else ""
+        updates["system_message"] = SystemMessage(content=(
+            base_prompt
+            + "\n\n【当前页面商品上下文（只对本次回答生效）】\n"
+            + page_context
+        ))
+    return handler(request.override(**updates))
 
 
 def start_agent() -> None:
@@ -117,21 +129,46 @@ def close_agent() -> None:
         resources.close()
 
 
-def get_visible_history(thread_id: str) -> list[dict[str, str]]:
-    """从 checkpointer 的完整状态里取可展示的 user/assistant 消息，隐藏工具中间记录。"""
+def get_visible_history(thread_id: str, include_evidence: bool = False) -> list[dict]:
+    """从 checkpointer 取可展示的 user/assistant；默认返回与旧版完全相同的形状。"""
     state = get_agent().get_state({"configurable": {"thread_id": thread_id}})
     raw_messages = (state.values or {}).get("messages", [])
-    history: list[dict[str, str]] = []
+    if not include_evidence:
+        history: list[dict] = []
+        for message in raw_messages:
+            if isinstance(message, HumanMessage):
+                role = "user"
+            elif isinstance(message, AIMessage) and not getattr(message, "tool_calls", None):
+                role = "assistant"
+            else:
+                continue
+            content = message.content if isinstance(message.content, str) else str(message.content)
+            if content:
+                history.append({"role": role, "content": content})
+        return history
+
+    history = []
+    turn_messages: list = []
     for message in raw_messages:
         if isinstance(message, HumanMessage):
-            role = "user"
+            turn_messages = [message]
+            content = message.content if isinstance(message.content, str) else str(message.content)
+            if content:
+                history.append({"role": "user", "content": content})
         elif isinstance(message, AIMessage) and not getattr(message, "tool_calls", None):
-            role = "assistant"
-        else:
-            continue
-        content = message.content if isinstance(message.content, str) else str(message.content)
-        if content:
-            history.append({"role": role, "content": content})
+            content = message.content if isinstance(message.content, str) else str(message.content)
+            if content:
+                evidence = extract_turn_evidence([*turn_messages, message])
+                history.append({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_trace": evidence["tool_trace"],
+                    "sources": evidence["sources"],
+                    "items": evidence["items"],
+                })
+            turn_messages = []
+        elif isinstance(message, (AIMessage, ToolMessage)):
+            turn_messages.append(message)
     return history
 
 
@@ -142,9 +179,49 @@ def _summarize(text: str) -> str:
     return first if len(first) <= 60 else first[:60] + "…"
 
 
+def _summarize_args(args: object) -> str:
+    """参数摘要只用于界面展示，最多 120 字，不是思维链。"""
+    if not isinstance(args, dict) or not args:
+        return "{}"
+    parts = []
+    for key, value in args.items():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            rendered = value.strip().replace("\n", " ")
+        else:
+            try:
+                rendered = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                rendered = str(value)
+        parts.append(f"{key}={rendered}")
+    summary = "；".join(parts) if parts else "{}"
+    return summary if len(summary) <= 120 else summary[:119] + "…"
+
+
+_TRACE_STATUSES = {"success", "empty", "error"}
+
+
+def _tool_status(message: ToolMessage) -> str | None:
+    artifact = getattr(message, "artifact", None)
+    if isinstance(artifact, dict) and artifact.get("status") in _TRACE_STATUSES:
+        return artifact["status"]
+    if getattr(message, "status", None) == "error":
+        return "error"
+    # 旧会话的 ToolMessage 没有 artifact，不能凭默认值把失败结果误标成 success。
+    return None
+
+
 def extract_answer_and_trace(messages: list) -> tuple:
     answer = ""
     trace = []
+    status_by_call = {}
+    for m in messages:
+        if isinstance(m, ToolMessage):
+            call_id = getattr(m, "tool_call_id", None)
+            status = _tool_status(m)
+            if call_id and status is not None:
+                status_by_call[call_id] = status
     for m in messages:
         if isinstance(m, AIMessage):
             content = getattr(m, "content", "")
@@ -153,10 +230,95 @@ def extract_answer_and_trace(messages: list) -> tuple:
             for tc in getattr(m, "tool_calls", None) or []:
                 name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "?")
                 args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", {})
-                trace.append({"tool": name, "args": args})
+                call_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+                item = {"tool": name, "args": args, "args_summary": _summarize_args(args)}
+                if call_id:
+                    item["call_id"] = call_id
+                    if call_id in status_by_call:
+                        item["status"] = status_by_call[call_id]
+                trace.append(item)
         elif isinstance(m, ToolMessage):
-            trace.append({
+            call_id = getattr(m, "tool_call_id", None)
+            item = {
                 "tool": getattr(m, "name", "?"),
                 "result": _summarize(str(getattr(m, "content", ""))),
-            })
+            }
+            if call_id:
+                item["call_id"] = call_id
+            status = _tool_status(m)
+            if status is not None:
+                item["status"] = status
+            trace.append(item)
     return answer, trace
+
+
+_ITEM_CARD_FIELDS = ("id", "title", "price", "status", "categoryId", "imageUrl")
+
+
+def _collect_evidence(messages: list) -> tuple[list[dict], list[dict]]:
+    """只从工具真实 artifact 汇总来源和商品；同一小节/商品去重并保持首次出现顺序。"""
+    sources: list[dict] = []
+    source_index: dict[tuple[str, str], int] = {}
+    seen_snippets: dict[tuple[str, str], set[str]] = {}
+    items: list[dict] = []
+    item_index: dict[object, int] = {}
+
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        artifact = getattr(message, "artifact", None)
+        if not isinstance(artifact, dict):
+            continue
+
+        raw_sources = artifact.get("sources")
+        if isinstance(raw_sources, list):
+            for raw in raw_sources:
+                if not isinstance(raw, dict):
+                    continue
+                doc_title, section = raw.get("doc_title"), raw.get("section")
+                if not isinstance(doc_title, str) or not isinstance(section, str):
+                    continue
+                key = (doc_title, section)
+                index = source_index.get(key)
+                if index is None:
+                    index = len(sources)
+                    source_index[key] = index
+                    seen_snippets[key] = set()
+                    sources.append({
+                        "doc_title": doc_title,
+                        "section": section,
+                        "source": raw.get("source") if isinstance(raw.get("source"), str) else "",
+                        "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else "",
+                        "snippets": [],
+                    })
+                raw_snippets = raw.get("snippets")
+                if not isinstance(raw_snippets, list):
+                    continue
+                for snippet in raw_snippets:
+                    if not isinstance(snippet, dict) or not isinstance(snippet.get("text"), str):
+                        continue
+                    chunk_id = snippet.get("chunk_id") if isinstance(snippet.get("chunk_id"), str) else ""
+                    key_for_snippet = chunk_id or snippet["text"]
+                    if key_for_snippet in seen_snippets[key]:
+                        continue
+                    seen_snippets[key].add(key_for_snippet)
+                    sources[index]["snippets"].append({"chunk_id": chunk_id, "text": snippet["text"]})
+
+        raw_items = artifact.get("items")
+        if isinstance(raw_items, list):
+            for raw in raw_items:
+                if not isinstance(raw, dict) or raw.get("id") is None:
+                    continue
+                item_id = raw.get("id")
+                if item_id not in item_index:
+                    item_index[item_id] = len(items)
+                    items.append({field: raw.get(field) for field in _ITEM_CARD_FIELDS})
+
+    return sources, items
+
+
+def extract_turn_evidence(messages: list) -> dict:
+    """chat 与历史接口共用：本轮回答、工具证据、来源片段、真实商品卡片。"""
+    answer, trace = extract_answer_and_trace(messages)
+    sources, items = _collect_evidence(messages)
+    return {"answer": answer, "tool_trace": trace, "sources": sources, "items": items}
