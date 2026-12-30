@@ -242,3 +242,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-day16.p
 
 - Day15 最后提交 `72b8dff`：反馈、管理端知识库、评测；Day16 提交（当前本地 HEAD）在它之后，未 push。
 - `scripts/verify-day13.ps1`、`verify-day14.ps1`、`verify-day15.ps1`、`verify-day16.ps1` 代表各阶段入口；当前用 Day16。历史长 README 可看 `git show 72b8dff:README.md`。
+## 10. 统一启动
+```powershell
+cd D:\projects\campus-market
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-dev.ps1
+```
+
+## 11. Vercel 部署（只放前端）
+
+Vercel 只承载 `frontend` 静态页面，不运行 Spring Boot / FastAPI / MySQL / Redis。部署前仍要有一个公网 HTTPS 的后端入口（自购服务器、Railway、或临时 Cloudflare Tunnel 等）。
+
+1. 把仓库推到 GitHub（`origin` 指向 `chenxintao-seu/campus-market`）。Vercel → **Add New → Project** → Import 这个仓库。
+2. **Root Directory 选 `frontend`**（非常重要；`frontend/vercel.json` 只在这个目录下生效）。Framework Preset 选 Vite，Build Command `npm run build`，Output `dist`。
+3. Vercel 项目 **Settings → Environment Variables**（Production 与 Preview 都要设）增加：`BACKEND_ORIGIN=https://你的-spring-公网入口`、`AGENT_ORIGIN=https://你的-agent-公网入口`。两个都写 **https、无末尾斜杠**；若由同一网关按路径分流，二者可设同一个 origin。不要在这些变量放 JWT/DATABASE 密码。
+4. 重新 Deploy。`frontend/vercel.json` 用 Vercel `routes` 的 `${VAR}` 环境变量展开：`/api/agent/(.*)` 先转给 `${AGENT_ORIGIN}/api/agent/$1`，再 `/api/(.*)` 与 `/uploads/(.*)` 转给 `${BACKEND_ORIGIN}`，最后是 SPA 的 filesystem + `/index.html` 回退。浏览器对 Vercel 始终同源，因此不需要给两个后端加 CORS。
+5. 验收：打开 `https://<项目>.vercel.app`，检查页面、登录、商品图片（`/uploads`）、普通请求 `/api/...`、流式 `/api/agent/chat/stream`。**Vercel 对长 SSE 的外部转发本次尚未实测**；若流式在代理处超时，改成前端 `VITE_*` 直连后端并给 Spring/FastAPI 加 CORS（目前未做，是后续选项）。
+
+注意：Vercel 必须能访问 `BACKEND_ORIGIN` / `AGENT_ORIGIN` 的公网 HTTPS 地址（`localhost`/`127.0.0.1` 不行）。环境变量没设时 `routes` 会保留 `${...}` 字面量，接口自然失败。`frontend/vercel.json` 已提交，但本项目尚未实际在 Vercel 上部署过。

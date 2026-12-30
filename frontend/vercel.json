@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "routes": [
+    {
+      "src": "/api/agent/(.*)",
+      "dest": "${AGENT_ORIGIN}/api/agent/$1",
+      "env": ["AGENT_ORIGIN"]
+    },
+    {
+      "src": "/api/(.*)",
+      "dest": "${BACKEND_ORIGIN}/api/$1",
+      "env": ["BACKEND_ORIGIN"]
+    },
+    {
+      "src": "/uploads/(.*)",
+      "dest": "${BACKEND_ORIGIN}/uploads/$1",
+      "env": ["BACKEND_ORIGIN"]
+    },
+    { "handle": "filesystem" },
+    { "src": "/(.*)", "dest": "/index.html" }
+  ]
+}
