@@ -111,6 +111,14 @@ def _failure_mode_env(name: str) -> str:
     return value
 
 
+def _optional_failure_mode_env(name: str, default: str) -> str:
+    raw = os.getenv(name, "").strip().lower().replace("-", "_")
+    value = raw or default
+    if value not in {"fail_open", "fail_closed"}:
+        raise ConfigError(f"环境变量 {name} 只能是 fail_open 或 fail_closed")
+    return value
+
+
 # ===== Day 12：agent chat 限流的本地 Redis 客户端配置（阈值也来自 .env）=====
 REDIS_HOST = _require("REDIS_HOST")
 REDIS_PORT = _required_int_env("REDIS_PORT", 1, 65535)
@@ -120,3 +128,10 @@ REDIS_SOCKET_TIMEOUT_SECONDS = _required_positive_float_env("REDIS_SOCKET_TIMEOU
 CHAT_RATE_LIMIT_MAX_REQUESTS = _required_int_env("AGENT_CHAT_RATE_LIMIT_MAX_REQUESTS", 1)
 CHAT_RATE_LIMIT_WINDOW_SECONDS = _required_int_env("AGENT_CHAT_RATE_LIMIT_WINDOW_SECONDS", 1)
 CHAT_RATE_LIMIT_FAILURE_MODE = _failure_mode_env("AGENT_CHAT_RATE_LIMIT_FAILURE_MODE")
+
+
+# ===== Day 13：chat 幂等（Redis 短期收据；缺省 600 秒 / fail_closed）=====
+CHAT_IDEMPOTENCY_TTL_SECONDS = _positive_int_env("AGENT_CHAT_IDEMPOTENCY_TTL_SECONDS", 600)
+CHAT_IDEMPOTENCY_FAILURE_MODE = _optional_failure_mode_env(
+    "AGENT_CHAT_IDEMPOTENCY_FAILURE_MODE", "fail_closed"
+)

@@ -1,0 +1,4 @@
+# Day 13 agent-service test dependencies (test-only, not runtime).
+# Install from agent-service:
+# .\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements-test.txt
+pytest==9.2.0

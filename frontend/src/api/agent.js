@@ -1,5 +1,5 @@
 import http from './http'
-import { getBackendErrorMessage } from '../utils/error'
+import { classifyAgentError } from '../utils/agentError'
 
 // 真实 LLM 可能多轮调用工具，不能沿用通用 http 的 10 秒超时。
 export const AGENT_CHAT_TIMEOUT_MS = 180000
@@ -35,9 +35,10 @@ export async function getConversationMessages(conversationId) {
   return Array.isArray(response.data?.messages) ? response.data.messages : []
 }
 
-export async function sendChatMessage(conversationId, message, itemId = null) {
+export async function sendChatMessage(conversationId, message, itemId = null, requestId = null) {
   const body = { conversation_id: conversationId, message }
   if (Number.isInteger(itemId) && itemId > 0) body.item_id = itemId
+  if (typeof requestId === 'string' && requestId) body.request_id = requestId
   const response = await http.post(
     '/agent/chat',
     body,
@@ -47,18 +48,5 @@ export async function sendChatMessage(conversationId, message, itemId = null) {
 }
 
 export function getAgentErrorMessage(error, fallback) {
-  const detail = error?.response?.data?.detail
-  if (typeof detail === 'string' && detail.trim()) {
-    return detail
-  }
-  if (Array.isArray(detail)) {
-    const messages = detail
-      .map((item) => (typeof item === 'string' ? item : item?.msg))
-      .filter(Boolean)
-    if (messages.length > 0) return messages.join('；')
-  }
-  if (error?.code === 'ECONNABORTED' || /timeout/i.test(error?.message || '')) {
-    return '等待回答超时，请稍后重试。'
-  }
-  return getBackendErrorMessage(error, fallback)
+  return classifyAgentError(error, fallback).message
 }

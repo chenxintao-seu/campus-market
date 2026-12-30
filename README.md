@@ -827,7 +827,7 @@ $env:PYTHONUTF8 = '1'
 |---|---|
 | 刷新后“当前咨询商品”横幅没有了 | 设计如此：页面上下文只放 runtime context，不写入会话；重新从详情页点“问助手”。 |
 | 换了详情页后还带着旧商品 | 正常离开/切换商品/点“清除”/从悬浮入口打开都会清；若遇异常先点横幅右侧“清除”再重试。 |
-| 回答要等很久 | 当前是同步 JSON、非流式；真实模型要几十秒，客户端 timeout 180 秒。发送按钮会 loading/禁用，别当失败。无幂等键，客户端超时后重试可能重复提交。 |
+| 回答要等很久 | 当前是同步 JSON、非流式；真实模型要几十秒，客户端 timeout 180 秒。发送按钮会 loading/禁用，别当失败。Day 13 起前端发送带 request_id：失败后点“重试”复用同一编号；超时后不要当成新消息重发。详见第 20 节。 |
 | 旧会话没有工具证据 | 旧历史没有 `content_and_artifact` 的 artifact；只显示旧文本，`status` 显示“状态未记录”，sources/items 为空。新问答会产生证据。 |
 | 工具证据里的状态在哪里 | 每条助手气泡下方的证据区：展开“工具调用 N 次”，看 `search_items` 等状态和摘要；点“检索来源 N 个”展开来源/片段。 |
 | `/api/agent` 404 或打到了 Spring Boot | 看 Vite 配置里 `/api/agent` 是否在 `/api` 之前，agent-service 是否在 8000；生产环境需同样加反向代理。 |
@@ -936,7 +936,7 @@ docker volume inspect campus-redis-data
 | chat 限流 | `campus:ratelimit:agent:chat:user:<user_id>` | `60s`（`AGENT_CHAT_RATE_LIMIT_WINDOW_SECONDS`） |
 
 - 全部以 `campus:` 开头，全部有正 TTL；限流 Lua 保证首次计数和 TTL 在同一原子操作内。登录阈值 5、窗口 1m；chat 阈值 20、窗口 60s。Redis 连接项只在本机被 Git 忽略的 `backend/src/main/resources/application-local.properties` 和 `agent-service/.env`；`application.properties` 只保留 TTL/阈值等非敏感配置，`.env.example` 只留占位符。
-- Redis 只用于上面三种 Key；会话元数据仍在 SQLite，LangGraph checkpoint 仍在 SQLite；聊天历史、商品/订单/用户表没有动。
+- 截至 Day 12，Redis 只用于上面三种 Key；Day 13 新增的幂等 Key 见第 20 节。会话元数据仍在 SQLite，LangGraph checkpoint 仍在 SQLite；聊天历史、商品/订单/用户表没有动。
 
 ### 19.5 新增/修改文件
 
@@ -964,3 +964,119 @@ docker volume inspect campus-redis-data
 - 登录 fail-open、chat fail-closed 是已确认的取舍：Redis 故障时前者暂时失去暴力保护，后者让 chat 明确 503；没有本地内存兜底。
 - 分类缓存只靠 TTL 过期，无主动失效入口；并发 miss 可能同时查 MySQL（未做单飞锁）。Redis 数据清空会自然重建，不影响 MySQL。
 - 没有新增前端 UI/交互，也没有做真实模型端到端、D9/D10 长模型套件、RAG 在线验收；本轮的确定性契约、旧离线自检和构建均已通过。
+
+## 20. Day 13：聊天幂等、失败体验与可测试性
+
+> 2026-12-30。范围只做三块：聊天幂等（request_id）、失败体验、测试栈。没有新增流式、分页、写工具；没有改 MySQL 业务表；没有把会话、历史或 LangGraph checkpoint 搬进 Redis。
+> 本节是当前实现说明；第 15–19 节是之前各天的时点记录。
+
+### 20.1 接口与兼容
+
+`POST /api/agent/chat` 的旧请求体上增加**可选** `request_id`：
+
+```json
+{"conversation_id":"…","message":"…","item_id":38,"request_id":"<uuid>"}
+```
+
+- 合法 `request_id`：1–64 位字母、数字、`-`、`_`；不传或 `null` → 走旧路径，行为完全不变；非法 → 422。
+- 成功 200 的顶层仍是 `answer / tool_trace / sources / items`，不回显 request_id。
+- 只有带 `request_id` 的新路径使用下面这些结构化错误（响应体为 `{"detail":"中文原因","code":"CODE"}`）：
+
+| HTTP | code | 什么时候 |
+|---|---|---|
+| 504 | `MODEL_TIMEOUT` | 模型响应超时（可手动重试同一 request_id） |
+| 502 | `MODEL_AUTH / MODEL_CONFIG / MODEL_UNAVAILABLE / MODEL_RATE_LIMITED / MODEL_ERROR` | 模型鉴权、模型名、连接、上游限流或其它模型异常 |
+| 409 | `IDEMPOTENCY_IN_PROGRESS` | 同一指纹的请求仍在处理中 |
+| 409 | `IDEMPOTENCY_MISMATCH` | 同一个 request_id 被用于不同业务载荷 |
+| 503 | `IDEMPOTENCY_UNAVAILABLE` | 幂等 Redis 不可用，按已确认的 fail-closed 不调用模型 |
+
+- 新路径的 401、429（带 `Retry-After`）、404、422 等仍沿用原 `detail` 形状和 HTTP 头。
+- **旧客户端（不带 request_id）不变**：模型异常仍是 HTTP 200 的空证据 `answer` 文本；401/429/404/503 的形状也不变。D11 的 42 项和 D12 的 19 项旧自检因此不用改。
+
+### 20.2 数据流与载荷指纹
+
+1. JWT 验签得到 `current_user.user_id`；先照旧执行 chat 的 20 次/60 秒限流（**重放也计入**，不给幂等开绕路）。
+2. 有 `request_id` 时计算业务载荷指纹：`sha256(json.dumps({"conversation_id": …, "message": message.strip(), "item_id": item_id}, ensure_ascii=False, sort_keys=True, separators=(",", ":")))`。`item_id` 缺省与 `null` 等价；未知扩展字段不参与指纹；`request_id` 不参与指纹。
+3. Redis 原子 claim：没有记录 → 占位并继续；`pending + 同指纹` → 409 IN_PROGRESS；`done + 同指纹` → 直接返回首次 200 JSON（不再调模型/工具，也不重复写历史）；指纹不同 → 409 MISMATCH。
+4. 首次请求继续原流程：会话归属校验 → 可选 item_id 的公开商品读取 → `chat_lock` 内 `graph.invoke` → 抽取本轮证据 → `touch_conversation`。
+5. 成功时 `complete` 保存 result；校验失败或模型失败时 `release` 本次占位，允许同一 request_id 手动重试。不带 request_id 时完全跳过 2–5。
+
+### 20.3 Redis 幂等记录
+
+```text
+Key:   campus:idempotency:agent:chat:user:<user_id>:<sha256(request_id) 的十六进制>
+类型:  Hash
+字段:  state        pending | done
+       fingerprint  上面的规范载荷 SHA-256
+       claim_id     本次占位的随机 UUID，只有占位者能完成/释放
+       result       done 时保存的首次 200 响应 JSON（answer/tool_trace/sources/items）
+TTL:   AGENT_CHAT_IDEMPOTENCY_TTL_SECONDS，默认 600 秒
+```
+
+- `user_id` 只来自验签后的 JWT；用 `request_id` 的哈希做 Key，不存原串；记录中没有 JWT、密码或本地配置。
+- **占位 Lua**：不存在时在同一脚本里 `HSET(state=pending, fingerprint, claim_id) + EXPIRE 600`；存在时比较指纹/状态。读和写在同一个 Redis 原子操作里，两个并发重复只有一个能拿到 claimed。
+- **完成 Lua**：只有 `claim_id` 匹配且状态仍为 `pending` 才能写 `state=done, result=…`；HSET 保留原 TTL，不续期。
+- **释放 Lua**：同样核对 `claim_id` + `pending` 后 `DEL`，不会误删后来者的占位。
+- `TTL` 从首次占位起算，**重放和完成都不续期**。TTL 到期后同一 `request_id` 按新请求处理，可能再次调用模型——这是 10 分钟幂等窗口的明确边界，已有测试。
+- 幂等 Redis 不可用时默认 **fail-closed**（503，不调模型）；`AGENT_CHAT_IDEMPOTENCY_FAILURE_MODE=fail_open` 分支仅保留作配置对照。注意当前 chat 限流本身就是 fail-closed：同一个 Redis 整体不可用时，请求在限流那一步已经 503。
+- 幂等记录只是短期收据，不是聊天历史主存储；历史/会话元数据/checkpoint 仍在 SQLite。重放不调用模型或工具、不更新历史。已有 `chat_lock` 仍负责 SQLite/LangGraph 串行。
+- 已知边界：如果模型执行超过 TTL，旧占位过期后可能被新的请求重新占位；旧执行者之后 `complete` 会失败并只记 WARN，不会覆盖新占位。`complete` 在模型成功之后写 Redis 失败时也只会 WARN，回答仍返回但不能写入幂等收据。
+
+### 20.4 前端失败体验
+
+- `frontend/src/utils/agentError.js` 的 `classifyAgentError(error, fallback)` 是纯函数，返回 `{kind, message, retryable, retryAfterSeconds, code}`。覆盖 401、429（读取 `Retry-After` 整数秒）、客户端等待超时、Agent 不可达、模型超时/模型故障、幂等 409/503、商品/会话 404、422、503 限流 Redis/商品读取失败、500 无 detail 等。
+- `frontend/src/composables/useChatAttempt.js` 管理“一次发送”：
+  - `beginNew(...)` → 生成新 `requestId`（`crypto.randomUUID()`）并清掉旧重试；
+  - `rememberFailure(attempt)` → 只对可重试错误记住这次 attempt；
+  - `getRetryAttempt()` → 点“重试”时原样取回，**不生成新编号**；
+  - `clearAttempt()` → 成功、编辑草稿、切换会话、清上下文后清除。
+- [AssistantDrawer.vue](frontend/src/components/AssistantDrawer.vue) 发送时新建 attempt；失败按分类结果展示中文提示；只有 `retryable` 才出现「重试」；429 会把秒数写进提示并倒计时禁用重试，倒计时结束也不会自动发请求；编辑草稿后旧重试按钮消失，下一次发送换新 `request_id`。
+- 401 仍由现有 `http.js` 拦截器清登录态并跳登录页，显示“登录已失效，请重新登录”。
+
+### 20.5 测试栈与命令
+
+- **pytest 9.2.0**（`agent-service/.venv`，`requirements-test.txt`）：22 个测试 —— `tests/test_idempotency_store.py` 10 个、`tests/test_chat_idempotency_api.py` 12 个（存储、HTTP 重放、并发 409、TTL 到期、冲突、旧契约、模型超时、幂等不可用等）。用临时 SQLite、合成 user_id 和真实本机 Redis，不调真实模型。
+- **Vitest 5.1.2**（frontend devDependencies）：17 个测试 —— `tests/unit/agentError.spec.js` 9、`agentApi.spec.js` 4、`useChatAttempt.spec.js` 4。纯 JS/Node，不需要 jsdom。
+- **@playwright/test 1.66.1**（frontend devDependencies）：`tests/e2e/assistant-retry.spec.js` 3 条 —— 504 后同 id 重试→成功展示证据→新消息换 id；429 展示并倒计时；编辑消息换 id。`playwright.config.js` 用 `channel: 'msedge'` 的**本机 Edge**，不下载 Chromium；测试用 `page.route` 只 mock `/api/` 的网络响应，Vue/axios/按钮都走真实页面代码；`webServer` 自动启动 Vite 5173。
+- 旧的自检 `check_*.py` 一个都没有重写。`scripts/verify-day13.ps1` 统一入口依次运行：pytest → 12 个旧离线自检 → Vitest → Playwright → 前端构建 → 后端 `mvnw -o test` → `mvnw -o -DskipTests package`，共 18 步，任何一步非 0 最终 exit 1。
+
+```powershell
+Set-Location D:\projects\campus-market
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-day13.ps1
+```
+
+单独运行：
+
+```powershell
+Set-Location D:\projects\campus-market\agent-service
+.\.venv\Scripts\python.exe -m pytest
+Set-Location D:\projects\campus-market\frontend
+npm.cmd run test:unit
+npm.cmd run test:e2e
+```
+
+全新 clone 的测试依赖（本机已装好、不要重复安装）：`agent-service` 里 `.venv/Scripts/python.exe -m pip install --index-url https://pypi.org/simple --only-binary=:all: -r requirements-test.txt`；`frontend` 里 `npm.cmd install`。不需要运行 `playwright install`（本机使用 Edge）。
+
+### 20.6 本轮新增/修改文件
+
+- agent-service 新增：`app/idempotency.py`、`app/chat_errors.py`、`pytest.ini`、`requirements-test.txt`、`tests/conftest.py`、`tests/test_idempotency_store.py`、`tests/test_chat_idempotency_api.py`。
+- agent-service 修改：`app/main.py`（可选 request_id、claim/complete/release、结构化错误）、`app/config.py`、`.env.example`（SQLite、限流之外的 Day 13 配置）。
+- frontend 新增：`src/utils/agentError.js`、`src/composables/useChatAttempt.js`、`vitest.config.js`、`playwright.config.js`、`tests/unit/*.spec.js`、`tests/e2e/assistant-retry.spec.js`。
+- frontend 修改：`src/api/agent.js`、`src/components/AssistantDrawer.vue`、`package.json`、`package-lock.json`、`.gitignore`。
+- 根目录新增 `scripts/verify-day13.ps1` 并更新本 README。**其余后端生产代码、`check_*.py`、`rate_limit.py`、`requirements.txt` 未改。**
+
+### 20.7 本轮最终验收（2026-12-30，真实命令）
+
+- 运行 `scripts/verify-day13.ps1` → exit 0，`ALL DAY 13 CHECKS PASSED (18 steps)`。
+- `pytest`：**22 passed**；`vitest run`：**17 passed**；`playwright test`：**3 passed**；`npm run build`：exit 0（1695 modules）。
+- 后端 `mvnw -o test`：`Tests run: 60, Failures: 0, Errors: 0, Skipped: 0`，`BUILD SUCCESS`；`mvnw -o -DskipTests package`：exit 0。旧自检：`check_d11_contract.py` exit 0（42 项）、`check_d12_rate_limit.py` exit 0（19 项），其余 10 个旧离线自检全部 exit 0。
+- Redis 清理：验收刚结束时 `DBSIZE=61`，都是旧 D11/D12 自检的 chat 限流 Key（60 秒 TTL）；等 TTL 后剩 1 个 `campus:cache:categories:enabled:v1`（后端测试的分类缓存，300 秒 TTL）；确认 Key 名后删除，最终 `DBSIZE=0`，`campus:idempotency:*` 残留 0。`campus:*` 只剩空库，`PING→PONG`。
+- 新测试的隔离：pytest 用系统临时目录 SQLite + 合成 user_id，并只清理本次前缀；Playwright 只 mock `/api/`，不写 MySQL/Redis。旧 `mvnw test` 的数据行为未改。
+- **没有重跑**需要真实模型的长套件（`check_d9_e2e.py`、`check_rag_e2e.py` 等）；也**没有启动真实 8080/8000 服务**做 HTTP 冒烟。本轮新幂等的 API 级验证是 TestClient + 假图 + 真 Redis；Playwright 是浏览器级但网络响应为 `page.route` mock。这些未验证项不冒充实测。
+
+### 20.8 已知限制与未解决事项
+
+- 幂等只覆盖 `POST /api/agent/chat` 的 `request_id` 请求；其他接口没有。窗口是 600 秒，TTL 到期/Redis 数据被清空后可能再次执行模型。
+- 处理中的重复请求返回 409 `IDEMPOTENCY_IN_PROGRESS`（没有新增可轮询的 status 接口）；前端只提示用户稍后手动重试，不自动轮询/自动重试。
+- 同一个 request_id 的重放仍先经过 chat 限流，超过 20 次/60 秒会先收到 429。
+- 单 worker `chat_lock` 和本地 SQLite 的边界不变；不是多实例架构。没有做幂等以外的扩展（流式、分页、写工具都没有）。

@@ -13,6 +13,8 @@ import {
   renameConversation,
   sendChatMessage,
 } from '../api/agent'
+import { useChatAttempt } from '../composables/useChatAttempt'
+import { classifyAgentError } from '../utils/agentError'
 import SafeMarkdown from './SafeMarkdown.vue'
 import AssistantEvidence from './AssistantEvidence.vue'
 
@@ -38,7 +40,9 @@ const sending = ref(false)
 const conversationsError = ref('')
 const historyError = ref('')
 const sendError = ref('')
-const retryPayload = ref(null)
+const { retryAttempt, beginNew, rememberFailure, getRetryAttempt, clearAttempt } = useChatAttempt()
+const retryCooldownSeconds = ref(0)
+let retryCooldownTimer = null
 
 const messageListEl = ref(null)
 const inputRef = ref(null)
@@ -81,6 +85,34 @@ async function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
+function stopRetryCooldown() {
+  if (retryCooldownTimer !== null) {
+    clearInterval(retryCooldownTimer)
+    retryCooldownTimer = null
+  }
+  retryCooldownSeconds.value = 0
+}
+
+function startRetryCooldown(seconds) {
+  stopRetryCooldown()
+  const total = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0
+  if (!total) return
+  retryCooldownSeconds.value = total
+  retryCooldownTimer = setInterval(() => {
+    if (retryCooldownSeconds.value <= 1) {
+      stopRetryCooldown()
+      return
+    }
+    retryCooldownSeconds.value -= 1
+  }, 1000)
+}
+
+function clearSendFailure() {
+  sendError.value = ''
+  clearAttempt()
+  stopRetryCooldown()
+}
+
 function resetWorkspace() {
   workspaceEpoch += 1
   clearAssistantContext()
@@ -90,8 +122,7 @@ function resetWorkspace() {
   draft.value = ''
   conversationsError.value = ''
   historyError.value = ''
-  sendError.value = ''
-  retryPayload.value = null
+  clearSendFailure()
   loadingConversations.value = false
   loadingMessages.value = false
   creatingConversation.value = false
@@ -117,8 +148,7 @@ async function loadMessagesForActive(epoch = workspaceEpoch) {
   }
   loadingMessages.value = true
   historyError.value = ''
-  sendError.value = ''
-  retryPayload.value = null
+  clearSendFailure()
   messages.value = []
   try {
     const list = await getConversationMessages(conversationId)
@@ -169,8 +199,7 @@ async function loadConversationsAndActive() {
 async function handleConversationChange() {
   if (sending.value) return
   draft.value = ''
-  sendError.value = ''
-  retryPayload.value = null
+  clearSendFailure()
   await loadMessagesForActive()
 }
 
@@ -180,8 +209,7 @@ async function handleNewConversation() {
   }
   const epoch = workspaceEpoch
   creatingConversation.value = true
-  sendError.value = ''
-  retryPayload.value = null
+  clearSendFailure()
   try {
     const created = await createConversation()
     if (epoch !== workspaceEpoch) return null
@@ -229,8 +257,7 @@ async function handleDeleteConversation() {
     activeConversationId.value = conversations.value[0]?.conversation_id || ''
     messages.value = []
     historyError.value = ''
-    sendError.value = ''
-    retryPayload.value = null
+    clearSendFailure()
     draft.value = ''
     ElMessage.success('会话已删除')
     if (activeConversationId.value) await loadMessagesForActive(epoch)
@@ -269,16 +296,21 @@ async function refreshAfterSend(conversationId, text) {
   }
 }
 
-async function performSend(conversationId, text, itemId = null) {
+async function performSend(attempt) {
   if (sending.value) return
   const epoch = workspaceEpoch
   sending.value = true
   sendError.value = ''
-  retryPayload.value = null
-  messages.value.push({ role: 'user', content: text, tool_trace: [], sources: [], items: [] })
+  stopRetryCooldown()
+  messages.value.push({ role: 'user', content: attempt.message, tool_trace: [], sources: [], items: [] })
   try {
-    const data = await sendChatMessage(conversationId, text, itemId)
-    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    const data = await sendChatMessage(
+      attempt.conversationId,
+      attempt.message,
+      attempt.itemId ?? null,
+      attempt.requestId,
+    )
+    if (epoch !== workspaceEpoch || attempt.conversationId !== activeConversationId.value) return
     messages.value.push({
       role: 'assistant',
       content: typeof data?.answer === 'string' && data.answer.trim() ? data.answer : '没有收到有效回复，请重试。',
@@ -286,13 +318,21 @@ async function performSend(conversationId, text, itemId = null) {
       sources: Array.isArray(data?.sources) ? data.sources : [],
       items: Array.isArray(data?.items) ? data.items : [],
     })
-    void refreshAfterSend(conversationId, text)
+    clearAttempt()
+    void refreshAfterSend(attempt.conversationId, attempt.message)
   } catch (error) {
     if (epoch !== workspaceEpoch) return
     if (messages.value[messages.value.length - 1]?.role === 'user') messages.value.pop()
     if (error.response?.status === 401) return
-    sendError.value = getAgentErrorMessage(error, '发送失败，请检查网络或服务状态后重试。')
-    retryPayload.value = { conversationId, message: text, itemId }
+    const info = classifyAgentError(error, '发送失败，请检查网络或服务状态后重试。')
+    sendError.value = info.message
+    if (info.retryable) {
+      rememberFailure(attempt)
+      if (info.retryAfterSeconds) startRetryCooldown(info.retryAfterSeconds)
+    } else {
+      clearAttempt()
+      stopRetryCooldown()
+    }
   } finally {
     if (epoch === workspaceEpoch) sending.value = false
   }
@@ -303,29 +343,29 @@ async function handleSend() {
   const text = draft.value.trim()
   if (!text) return
   draft.value = ''
-  sendError.value = ''
-  retryPayload.value = null
-  await performSend(activeConversationId.value, text, assistantState.contextItem?.id ?? null)
+  clearSendFailure()
+  const attempt = beginNew({
+    conversationId: activeConversationId.value,
+    message: text,
+    itemId: assistantState.contextItem?.id ?? null,
+  })
+  await performSend(attempt)
 }
 
 async function retryFailedSend() {
-  const payload = retryPayload.value
-  if (!payload || sending.value) return
-  if (payload.conversationId !== activeConversationId.value) {
-    retryPayload.value = null
-    sendError.value = ''
+  const attempt = getRetryAttempt()
+  if (!attempt || sending.value || retryCooldownSeconds.value > 0) return
+  if (attempt.conversationId !== activeConversationId.value) {
+    clearSendFailure()
     return
   }
-  retryPayload.value = null
-  sendError.value = ''
-  await performSend(payload.conversationId, payload.message, payload.itemId ?? null)
+  await performSend(attempt)
 }
 
 function handleClearContext() {
   if (sending.value) return
   clearAssistantContext()
-  sendError.value = ''
-  retryPayload.value = null
+  clearSendFailure()
 }
 
 function handleComposerKeydown(event) {
@@ -362,12 +402,18 @@ watch(
 watch(messages, () => void scrollToBottom(), { deep: true, flush: 'post' })
 watch(sending, () => void scrollToBottom(), { flush: 'post' })
 
+watch(draft, (value, previous) => {
+  if (sending.value || value === previous) return
+  if (getRetryAttempt()) clearAttempt()
+})
+
 onMounted(() => {
   if (assistantState.open && authState.token) void loadConversationsAndActive()
 })
 
 onBeforeUnmount(() => {
   workspaceEpoch += 1
+  stopRetryCooldown()
   assistantState.open = false
   clearAssistantContext()
 })
@@ -529,7 +575,14 @@ onBeforeUnmount(() => {
       <footer class="assistant-composer">
         <div v-if="sendError" class="assistant-send-error" role="alert">
           <span>{{ sendError }}</span>
-          <el-button link type="primary" :disabled="sending" @click="retryFailedSend">重试</el-button>
+          <span v-if="retryCooldownSeconds > 0" class="assistant-send-error-wait">还需等待 {{ retryCooldownSeconds }} 秒</span>
+          <el-button
+            v-if="retryAttempt"
+            link
+            type="primary"
+            :disabled="sending || retryCooldownSeconds > 0"
+            @click="retryFailedSend"
+          >{{ retryCooldownSeconds > 0 ? '重试（' + retryCooldownSeconds + ' 秒）' : '重试' }}</el-button>
         </div>
         <el-input
           ref="inputRef"
