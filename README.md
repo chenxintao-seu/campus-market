@@ -180,6 +180,16 @@ FastAPI 工具 → Spring 公开只读/内部知识库；Spring → FastAPI 内�
 
 ## 6. 启动、配置与数据库脚本
 
+**一键启动（推荐，PowerShell）：**
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-dev.ps1
+```
+
+`start-dev.ps1` 依次检查/启动 MySQL80、Docker Desktop/`campus-redis`、Spring Boot JAR、Agent、Vite，并等待 HTTP 200；已在运行的服务会跳过，不会重复启动，并打印本轮启动日志路径。它从仓库根用 JAR 启动 Spring，上传目录因此是根 `uploads/items`。已实测：各端口与 Redis 全停后执行这一条命令，exit 0，5173/8080/8000 均 200。
+
+手动三终端方式如下：
+
 前置：MySQL80 Running（`campus_market` 已迁移）；Redis 容器 `campus-redis` 可达；已有 `agent-service/.venv`、`frontend/node_modules`、本地 BGE 模型。首次在别的机器准备：后端 `mvnw.cmd` 依赖、frontend `npm.cmd install`（已有不要重复）、agent `.venv\Scripts\python.exe -m pip install -r requirements.txt`；模型在 `data/models/bge-small-zh-v1.5/`（被忽略，按 Day10 的 FastEmbed 本地文件）。
 
 ```powershell
