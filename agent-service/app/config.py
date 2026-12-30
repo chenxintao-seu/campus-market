@@ -135,3 +135,7 @@ CHAT_IDEMPOTENCY_TTL_SECONDS = _positive_int_env("AGENT_CHAT_IDEMPOTENCY_TTL_SEC
 CHAT_IDEMPOTENCY_FAILURE_MODE = _optional_failure_mode_env(
     "AGENT_CHAT_IDEMPOTENCY_FAILURE_MODE", "fail_closed"
 )
+
+# ===== Day 15：Spring Boot 管理代理 -> FastAPI 内部知识库接口的专用凭据 =====
+# 浏览器 JWT 不参与这个凭据；只放本地 .env，不进仓库、前端或日志。
+KNOWLEDGE_ADMIN_TOKEN = os.getenv("KNOWLEDGE_ADMIN_TOKEN", "").strip()

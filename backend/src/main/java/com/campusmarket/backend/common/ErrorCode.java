@@ -15,7 +15,10 @@ public enum ErrorCode {
     FORBIDDEN(40301, "无权操作该商品", HttpStatus.FORBIDDEN),
     ADMIN_REQUIRED(40302, "需要管理员权限", HttpStatus.FORBIDDEN),
     METHOD_NOT_ALLOWED(40501, "请求方法不支持", HttpStatus.METHOD_NOT_ALLOWED),
+    KNOWLEDGE_TOO_LARGE(41301, "知识库文档过大", HttpStatus.PAYLOAD_TOO_LARGE),
     UNSUPPORTED_MEDIA_TYPE(41501, "Content-Type 不支持，请使用 application/json", HttpStatus.UNSUPPORTED_MEDIA_TYPE),
+    KNOWLEDGE_INVALID_REQUEST(42202, "知识库文档校验失败", HttpStatus.UNPROCESSABLE_ENTITY),
+    KNOWLEDGE_SERVICE_UNAVAILABLE(50301, "知识库管理服务暂时不可用", HttpStatus.SERVICE_UNAVAILABLE),
     INTERNAL_ERROR(50000, "系统内部错误，请稍后重试", HttpStatus.INTERNAL_SERVER_ERROR);
 
 

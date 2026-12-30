@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 from . import agent as agent_module
-from . import chat_errors, idempotency, rate_limit
+from . import admin_knowledge_api, chat_errors, feedback_api, idempotency, knowledge_admin, rate_limit
 from . import session_api, session_store
 from . import streaming as sse
 from . import tools as tools_module
@@ -25,10 +25,13 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()
+    knowledge_admin.init_db()
+    knowledge_admin.start_worker()
     agent_module.start_agent()
     try:
         yield
     finally:
+        knowledge_admin.stop_worker()
         await agent_module.close_async_agent()
         agent_module.close_agent()
         rate_limit.close_client()
@@ -37,6 +40,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="CampusTrade Agent Service", version="0.1.0", lifespan=lifespan)
 app.include_router(session_api.router)
+app.include_router(feedback_api.router)
+app.include_router(admin_knowledge_api.router)
 
 
 @app.exception_handler(chat_errors.ChatApiError)

@@ -5,6 +5,7 @@ import http from '../api/http'
 import { getBackendErrorMessage } from '../utils/error'
 import { formatPrice, itemStatusMeta } from '../utils/item'
 import { formatDateTime } from '../utils/order'
+import AdminKnowledgePanel from '../components/AdminKnowledgePanel.vue'
 
 const PAGE_SIZES = [10, 20, 50]
 
@@ -295,6 +296,9 @@ async function changeItemStatus(item) {
             @size-change="handleSizeChange"
           />
         </div>
+      </el-tab-pane>
+      <el-tab-pane label="知识库" name="knowledge">
+        <AdminKnowledgePanel />
       </el-tab-pane>
     </el-tabs>
   </section>

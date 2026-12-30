@@ -87,6 +87,24 @@ export async function clearConversationContext(conversationId) {
   return response.data
 }
 
+export async function getConversationFeedback(conversationId) {
+  const response = await http.get(`${conversationPath(conversationId)}/feedback`)
+  return {
+    conversationId: typeof response.data?.conversation_id === 'string'
+      ? response.data.conversation_id
+      : conversationId,
+    items: Array.isArray(response.data?.items) ? response.data.items : [],
+  }
+}
+
+export async function saveAnswerFeedback(conversationId, messageId, payload) {
+  const response = await http.put(
+    `${conversationPath(conversationId)}/feedback/${encodeURIComponent(messageId)}`,
+    payload,
+  )
+  return response.data
+}
+
 export async function sendChatMessage(conversationId, message, itemId = null, requestId = null) {
   const body = buildChatBody(conversationId, message, itemId, requestId)
   const response = await http.post(

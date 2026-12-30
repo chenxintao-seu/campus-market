@@ -33,6 +33,33 @@ CREATE TABLE IF NOT EXISTS conversation_contexts (
     item_id INTEGER NOT NULL CHECK (item_id > 0),
     updated_at TEXT NOT NULL
 );
+
+-- Day 15: a user rates an assistant message at most once. The snapshot is
+-- produced only by the server from the visible checkpoint history.
+CREATE TABLE IF NOT EXISTS assistant_feedback (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL CHECK (user_id > 0),
+    conversation_id TEXT NOT NULL,
+    assistant_message_id TEXT NOT NULL,
+    rating TEXT NOT NULL CHECK (rating IN ('up', 'down')),
+    category TEXT,
+    note TEXT,
+    snapshot_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, assistant_message_id),
+    CHECK (length(assistant_message_id) > 0),
+    CHECK (note IS NULL OR length(note) <= 500),
+    CHECK (
+        (rating = 'up' AND category IS NULL AND note IS NULL)
+        OR (rating = 'down' AND category IN (
+            '答非所问', '引用不对', '商品不匹配', '编造信息', '太慢', '其他'
+        ))
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_user_conversation
+    ON assistant_feedback(user_id, conversation_id, updated_at);
 """
 
 
@@ -310,6 +337,11 @@ def delete_conversation(
         with conn:
             conn.execute(
                 "DELETE FROM conversation_contexts WHERE conversation_id = ? "
+                "AND EXISTS (SELECT 1 FROM conversations WHERE id = ? AND user_id = ?)",
+                (conversation_id, conversation_id, user_id),
+            )
+            conn.execute(
+                "DELETE FROM assistant_feedback WHERE conversation_id = ? "
                 "AND EXISTS (SELECT 1 FROM conversations WHERE id = ? AND user_id = ?)",
                 (conversation_id, conversation_id, user_id),
             )

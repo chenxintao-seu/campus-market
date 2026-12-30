@@ -74,22 +74,27 @@ class Chunk:
         }
 
 
-def _parse_document(path: Path) -> tuple[dict, str]:
-    raw = path.read_text(encoding="utf-8")
+def parse_document_content(raw: str, label: str = "document") -> tuple[dict, str]:
+    """解析一份 Markdown 文本的 frontmatter/正文；管理端上传与离线构建共用。"""
     if not raw.startswith("---\n"):
-        raise ValueError(f"{path.name}: 缺少 YAML frontmatter")
+        raise ValueError(f"{label}: 缺少 YAML frontmatter")
     parts = raw.split("---", 2)
     if len(parts) != 3:
-        raise ValueError(f"{path.name}: frontmatter 没有正确闭合")
+        raise ValueError(f"{label}: frontmatter 没有正确闭合")
     meta = yaml.safe_load(parts[1])
     if not isinstance(meta, dict):
-        raise ValueError(f"{path.name}: frontmatter 不是键值对")
+        raise ValueError(f"{label}: frontmatter 不是键值对")
     for key in ("doc_id", "title", "source", "category", "updated_at"):
         if not isinstance(meta.get(key), str) or not meta[key].strip():
-            raise ValueError(f"{path.name}: metadata {key} 必须是非空字符串")
+            raise ValueError(f"{label}: metadata {key} 必须是非空字符串")
     if meta.get("demo_only") is not True:
-        raise ValueError(f"{path.name}: demo_only 必须为 true")
+        raise ValueError(f"{label}: demo_only 必须为 true")
     return meta, parts[2].strip()
+
+
+def _parse_document(path: Path) -> tuple[dict, str]:
+    raw = path.read_text(encoding="utf-8")
+    return parse_document_content(raw, path.name)
 
 
 def _split_sections(body: str) -> list[tuple[str, str]]:
@@ -221,11 +226,68 @@ def embed_query(query: str) -> list[float]:
     return next(iter(model.query_embed(query))).tolist()
 
 
-def _client():
+def _client(path: Path | None = None):
+    """默认打开当前 Chroma；构建校验时可显式传入临时目录。"""
+    index_dir = Path(path) if path is not None else CHROMA_DIR
     return chromadb.PersistentClient(
-        path=str(CHROMA_DIR),
+        path=str(index_dir),
         settings=Settings(anonymized_telemetry=False),
     )
+
+
+def create_index_at(chunks: list[Chunk], vectors: list[list[float]], index_dir: Path) -> int:
+    """在指定空目录创建一个完整 collection；不碰当前正在服务的 CHROMA_DIR。"""
+    index_dir.mkdir(parents=True, exist_ok=False)
+    with _client(index_dir) as client:
+        collection = client.create_collection(
+            name=COLLECTION_NAME,
+            configuration={"hnsw": {"space": "cosine"}},
+            embedding_function=None,
+            metadata={
+                "description": "CampusTrade 演示知识库（非官方）",
+                "embedding_model": EMBEDDING_MODEL_NAME,
+                "embedding_dim": EMBEDDING_DIM,
+                "chunk_target_chars": CHUNK_TARGET_CHARS,
+                "chunk_overlap_items": CHUNK_OVERLAP_ITEMS,
+                "chunk_long_bullet_overlap_chars": CHUNK_OVERLAP_CHARS,
+            },
+        )
+        collection.add(
+            ids=[c.chunk_id for c in chunks],
+            documents=[c.text for c in chunks],
+            metadatas=[c.metadata() for c in chunks],
+            embeddings=vectors,
+        )
+        return collection.count()
+
+
+def verify_index_at(chunks: list[Chunk], index_dir: Path) -> int:
+    """验证候选/当前索引与源块一一对应，返回 collection.count()。"""
+    expected = {c.chunk_id: c for c in chunks}
+    if len(expected) != len(chunks):
+        raise ValueError("chunk_id 有重复")
+    with _client(index_dir) as client:
+        collection = client.get_collection(name=COLLECTION_NAME, embedding_function=None)
+        count = collection.count()
+        data = collection.get(include=["documents", "metadatas", "embeddings"])
+    ids = data["ids"]
+    if count != len(chunks) or len(ids) != len(chunks):
+        raise ValueError(f"索引块数量不对：{count} != {len(chunks)}")
+    if len(set(ids)) != len(ids) or set(ids) != set(expected):
+        raise ValueError("索引 id 与源块的 id 不一一对应")
+    for chunk_id, document, metadata in zip(ids, data["documents"], data["metadatas"]):
+        source = expected[chunk_id]
+        if document != source.text:
+            raise ValueError(f"索引正文与源块不一致：{chunk_id}")
+        if dict(metadata) != source.metadata():
+            raise ValueError(f"索引 metadata 与源块不一致：{chunk_id}")
+    embeddings = data.get("embeddings")
+    if embeddings is None or len(embeddings) != len(chunks):
+        raise ValueError("索引缺少 embedding")
+    for vector in embeddings:
+        if len(vector) != EMBEDDING_DIM:
+            raise ValueError("索引 embedding 维度不对")
+    return count
 
 
 def rebuild_index() -> dict[str, int]:

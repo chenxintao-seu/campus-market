@@ -12,6 +12,7 @@ import {
   deleteConversation,
   getAgentErrorMessage,
   getConversationContext,
+  getConversationFeedback,
   getConversationMessagesPage,
   isStreamFallbackError,
   listConversations,
@@ -27,6 +28,7 @@ import { useChatAttempt } from '../composables/useChatAttempt'
 import { classifyAgentError } from '../utils/agentError'
 import SafeMarkdown from './SafeMarkdown.vue'
 import AssistantEvidence from './AssistantEvidence.vue'
+import AssistantFeedback from './AssistantFeedback.vue'
 import AssistantMessageActions from './AssistantMessageActions.vue'
 
 const SUGGESTIONS = [
@@ -56,6 +58,9 @@ const historyError = ref('')
 const sendError = ref('')
 const contextBusy = ref(false)
 const contextError = ref('')
+const feedbackByMessageId = ref({})
+const feedbackLoading = ref(false)
+const feedbackLoadError = ref('')
 const { retryAttempt, beginNew, beginRegenerate, rememberFailure, getRetryAttempt, clearAttempt } = useChatAttempt()
 const retryCooldownSeconds = ref(0)
 let retryCooldownTimer = null
@@ -304,6 +309,9 @@ function resetWorkspace() {
   historyError.value = ''
   contextError.value = ''
   contextBusy.value = false
+  feedbackByMessageId.value = {}
+  feedbackLoading.value = false
+  feedbackLoadError.value = ''
   loadingConversations.value = false
   loadingMessages.value = false
   loadingOlderMessages.value = false
@@ -377,11 +385,64 @@ async function loadContextForActive(epoch = workspaceEpoch) {
   }
 }
 
+async function loadFeedbackForActive(epoch = workspaceEpoch) {
+  const conversationId = activeConversationId.value
+  if (!conversationId) {
+    feedbackByMessageId.value = {}
+    feedbackLoading.value = false
+    feedbackLoadError.value = ''
+    return
+  }
+  feedbackLoading.value = true
+  feedbackLoadError.value = ''
+  try {
+    const payload = await getConversationFeedback(conversationId)
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    if (payload.conversationId !== conversationId) return
+    const byMessage = {}
+    for (const item of payload.items) {
+      if (item && typeof item.message_id === 'string' && item.message_id) {
+        byMessage[item.message_id] = {
+          message_id: item.message_id,
+          rating: item.rating === 'down' ? 'down' : 'up',
+          category: typeof item.category === 'string' ? item.category : null,
+          note: typeof item.note === 'string' ? item.note : '',
+        }
+      }
+    }
+    feedbackByMessageId.value = byMessage
+  } catch (error) {
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    if (error.response?.status === 401) return
+    feedbackLoadError.value = getAgentErrorMessage(error, '反馈状态加载失败，请稍后重试。')
+  } finally {
+    if (epoch === workspaceEpoch && conversationId === activeConversationId.value) {
+      feedbackLoading.value = false
+    }
+  }
+}
+
+function retryLoadFeedback() {
+  if (feedbackLoading.value) return
+  void loadFeedbackForActive(workspaceEpoch)
+}
+
+function handleFeedbackSaved(message, saved) {
+  if (!saved || saved.message_id !== message.message_id) return
+  feedbackByMessageId.value = {
+    ...feedbackByMessageId.value,
+    [saved.message_id]: saved,
+  }
+}
+
 async function loadMessagesForActive(epoch = workspaceEpoch) {
   const conversationId = activeConversationId.value
   if (!conversationId) {
     messages.value = []
     nextCursor.value = null
+    feedbackByMessageId.value = {}
+    feedbackLoading.value = false
+    feedbackLoadError.value = ''
     historyError.value = ''
     assistantState.contextItem = null
     contextError.value = ''
@@ -392,6 +453,9 @@ async function loadMessagesForActive(epoch = workspaceEpoch) {
   clearSendFailure()
   messages.value = []
   nextCursor.value = null
+  feedbackByMessageId.value = {}
+  feedbackLoading.value = false
+  feedbackLoadError.value = ''
   try {
     const page = await getConversationMessagesPage(conversationId, { limit: AGENT_HISTORY_PAGE_SIZE })
     if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
@@ -405,7 +469,7 @@ async function loadMessagesForActive(epoch = workspaceEpoch) {
     if (epoch === workspaceEpoch) loadingMessages.value = false
   }
   if (epoch === workspaceEpoch && conversationId === activeConversationId.value && !historyError.value) {
-    await loadContextForActive(epoch)
+    await Promise.all([loadContextForActive(epoch), loadFeedbackForActive(epoch)])
   }
 }
 
@@ -500,6 +564,9 @@ async function handleNewConversation() {
     activeConversationId.value = created.conversation_id
     messages.value = []
     nextCursor.value = null
+    feedbackByMessageId.value = {}
+    feedbackLoading.value = false
+    feedbackLoadError.value = ''
     historyError.value = ''
     conversationsError.value = ''
     contextError.value = ''
@@ -541,6 +608,9 @@ async function handleDeleteConversation() {
     activeConversationId.value = conversations.value[0]?.conversation_id || ''
     messages.value = []
     nextCursor.value = null
+    feedbackByMessageId.value = {}
+    feedbackLoading.value = false
+    feedbackLoadError.value = ''
     historyError.value = ''
     contextError.value = ''
     assistantState.contextItem = null
@@ -998,6 +1068,11 @@ onBeforeUnmount(() => {
             >加载更早消息</el-button>
           </div>
 
+          <div v-if="feedbackLoadError" class="assistant-feedback-load-error" role="alert">
+            <span>反馈状态加载失败：{{ feedbackLoadError }}</span>
+            <button type="button" class="assistant-feedback-retry" @click="retryLoadFeedback">重试</button>
+          </div>
+
           <div
             v-for="message in messages"
             :key="message.key"
@@ -1024,6 +1099,15 @@ onBeforeUnmount(() => {
                 :can-regenerate="canRegenerateFor(message)"
                 :disabled="sending || loadingMessages || loadingOlderMessages"
                 @regenerate="handleRegenerate(message)"
+              />
+              <AssistantFeedback
+                v-if="message.role === 'assistant' && !message.streaming && message.content"
+                :conversation-id="activeConversationId"
+                :message-id="message.message_id || ''"
+                :feedback="message.message_id ? (feedbackByMessageId[message.message_id] || null) : null"
+                :loading="feedbackLoading"
+                :disabled="sending || loadingMessages || loadingOlderMessages || Boolean(feedbackLoadError)"
+                @saved="handleFeedbackSaved(message, $event)"
               />
             </div>
           </div>
@@ -1529,6 +1613,30 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: center;
   margin: 0 0 12px;
+}
+
+.assistant-feedback-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 6px 8px;
+  border: 1px solid #fde2e2;
+  border-radius: 6px;
+  background: #fef0f0;
+  color: #f56c6c;
+  font-size: 12px;
+}
+
+.assistant-feedback-retry {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid #fbc4c4;
+  border-radius: 4px;
+  background: #fff;
+  color: #f56c6c;
+  cursor: pointer;
 }
 
 .assistant-streaming-label {

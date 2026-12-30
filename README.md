@@ -1191,3 +1191,101 @@ npm.cmd run test:e2e
 - 普通聊天幂等的 Redis 收据仍只保存旧的 4 字段结果，没有存 message_id；流式重放缺 message_id 时前端重读最新分页页（旧 e2e mock 返回空页时保留已展示的临时结果）。
 - 回退是传输层/能力层的一次降级，不是无限重试；服务端明确 error 后用原错误 UX + 手动同 id 重试。没有做 SSE 断线自动重连/Last-Event-ID/消息序号事件。
 - 本轮没有做反馈/评价、管理端知识库、质量评测、写工具/HITL 等范围外能力。
+
+
+## 22. Day 15：回答反馈、管理端知识库与固定质量评测
+
+> 2026-12-30。本节是当前实现契约；第 15–21 节保留为各天时点记录。
+> 范围三块都完成：A 回答反馈 + 脱敏差评导出、B Spring Boot 管理端知识库维护、C 固定 Golden Set 质量评测。
+> 没有新增 Python/npm/Maven 依赖，没有写商城业务表或首页；旧 Day 1–14 接口与测试保持兼容。
+
+### 22.1 回答反馈（Agent SQLite）
+
+- 反馈与聊天 checkpoint、会话元数据共用 `agent-service/data/agent.sqlite3`（仍由 `AGENT_DB_PATH` 决定），表 `assistant_feedback` 由 `session_store.init_db()` 的 `CREATE TABLE IF NOT EXISTS` 补建。表含 `id`（`fb_…` 随机公开 id）、`user_id`、`conversation_id`、`assistant_message_id`、`rating`、`category`、`note`、`snapshot_json`、`created_at`、`updated_at`。
+- **归属**：JWT 验签后只取 `user_id`；先查会话属于当前用户，再在 `chat_lock` 内取当前可见历史，`message_id` 必须仍是当前分支的 assistant 消息才可从 checkpoint 取快照。不存在、别人的、用户自己的消息、已被重新生成替换的旧回答统一 404。未登录/坏 token 401。没有接收前端 userId、回答、价格、来源或商品快照。
+- `UNIQUE(user_id, assistant_message_id)`：同一用户同一消息只有一条；再次 `PUT` 更新原行，保留 `feedback_id`/`created_at`，只改 `rating/category/note/snapshot/updated_at`。`up` 不能带分类/备注；`down` 必须选六类之一（答非所问 / 引用不对 / 商品不匹配 / 编造信息 / 太慢 / 其他），备注 trim 后最多 500 字。Pydantic 校验失败 422，SQLite CHECK 再兜底。
+- 快照由服务端从本轮可见历史取：`question`（最近的更早 user 消息）、`answer`、`tool_trace`、`sources`、`items` 和提交时的 `context_item_id`；不含 token/密码或隐藏思维链。删除会话会同步删掉该会话全部反馈。
+- 接口（都在原 JWT 依赖下）：
+  - `GET /api/agent/conversations/{conversation_id}/feedback` → `{conversation_id, items:[{feedback_id,message_id,rating,category,note,created_at,updated_at}]}`；只查当前用户在该会话的自己的反馈。
+  - `PUT /api/agent/conversations/{conversation_id}/feedback/{message_id}`，body 例如 `{"rating":"up"}` 或 `{"rating":"down","category":"引用不对","note":"…"}` → 同上单条对象。401/404/422 与上面的规则一致；没有删除反馈 API。
+- **不改消息历史形状**：反馈单独 GET；普通/分页历史、旧无 limit 历史的字段没有增加 `feedback`。Day 14 的 SSE、重新生成、游标、上下文和旧 JSON 接口不变。重新生成产生新 `message_id`，旧反馈留在数据库但不带进新回答的界面状态。
+- 前端 `AssistantFeedback.vue` 挂在每条已完成且非流式的 assistant 气泡（在复制/重新生成操作区下方、证据区之后）：👍 立即 PUT；👎 展开六类 radio + 可选备注（500 字）+ 提交/取消；提交中禁用，失败显示原因和“重试”并保留输入，成功后显示“已反馈：…”、可“查看反馈”并修改。刷新/切会话会从 GET 恢复；反馈状态加载失败时不遮挡回答/证据，只在列表顶部提示和重试。旧消息没有稳定 `message_id` 时按钮禁用。没有 v-html。
+- 现有 `AssistantMessageActions.vue` 的复制、重新生成原样保留；证据区不因反馈控件改变。
+
+### 22.2 脱敏差评导出
+
+从 `agent-service` 目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe eval\export_bad_feedback.py
+# 默认 --db data\agent.sqlite3 --output data\eval\bad_feedback.jsonl
+```
+
+- **只导 `rating='down'`**，读库用 SQLite 只读 URI，不写源库；每个 JSONL 行有随机 `case_id`（feedback public id 再 sha256 前缀）、`captured_at`、`error_category`、`note_present`、`question`、`answer`、`tool_trace`、`sources`、`items`、`context_item_id`、`snapshot_sha256`。没有 user_id、conversation_id、原始 assistant/session id、用户名、Authorization 或 token；**备注正文不导出**（自由文本无法可靠脱敏）；对问题/回答中常见手机号、邮箱、长证件号、Bearer/sk 片段做遮蔽。无法保证模式覆盖所有隐私，导出文件在已忽略的 `data/`，不应提交或当公开数据。
+- 差评只是待复核线索，不是事实标签，不自动认定回答错误；选入 Golden 需要人工改组。此阶段没有管理端反馈后台、没有自动判错。
+
+### 22.3 管理端知识库：权限边界和接口
+
+- 浏览器只调 Spring：`/api/admin/knowledge/**` 先走原 `JwtInterceptor`（验 JWT）再走原 `AdminInterceptor` / `AdminAccessService` 每次查 MySQL `user.role/status`，不依赖前端隐藏或 JWT role。Spring 的 `AdminKnowledgeService` 再用已有 spring-web `RestClient` 调 FastAPI 内部 `/internal/admin/knowledge/**`，只在服务端请求头带 `X-Agent-Internal-Token`；**浏览器 JWT 不转发**。
+- 内部令牌来自 **两端被 git 忽略的本地配置**：agent-service `.env` 的 `KNOWLEDGE_ADMIN_TOKEN` 与 Spring `application-local.properties` 的 `campus.knowledge.internal-token` 必须是同一个随机值（本地已写入，不显示、不提交；`.env.example` 只有空占位）。FastAPI 用常量时间比较；没配置/错令牌返回 403，未配置时 Spring 返回 503。普通用户或管理员只拿 JWT 直接打 FastAPI 都不行；内部请求不接收 userId。
+- Spring 代理接口：`GET /api/admin/knowledge/documents`（文档摘要 + 索引摘要 + latest_task）、`GET /api/admin/knowledge/documents/{docId}`、`POST /api/admin/knowledge/documents`（body `{filename,content}`，201）、`PUT /api/admin/knowledge/documents/{docId}`（body `{content}`）、`POST /api/admin/knowledge/rebuilds`（202 任务）、`GET /api/admin/knowledge/rebuilds/{taskId}`（轮询）。上游 404/409/413/422 映射为 Spring `Result` 错误码 40401/40902/41301/42202，其他不可用为 50301；不把上游内部 HTML/堆栈回传。
+- 管理员身份被移除后下一次请求立即 403；注册/未登录是 401。前端只在 `/admin` 现有路由守卫通过后可见第三个“知识库”页签，但真实授权在 Spring 查库。
+
+### 22.4 知识库暂存、构建、切换与失败回滚
+
+- **工作副本**在 Agent SQLite 的 `knowledge_documents(doc_id PK, filename UNIQUE, content, revision, published_revision, created_at, updated_at)`。首次空表自动从仓库 `knowledge/*.md` 12 篇导入为 `published_revision=1`，源 Markdown 不在运行时被改；新增/修改只写工作副本，`published_revision != revision` 即“待重建”，不会立刻影响 `search_chunks`。本阶段不做删除文档，最多 200 篇。
+- **校验**（上传/修改/构建共用同一个服务端函数）：文件名为安全的 `<字母数字开头>[A-Za-z0-9._-]*.md`（最长 100），原文/规范换行后 UTF-8 不超过 256 KiB，有闭合 YAML frontmatter，`doc_id/title/source/category/updated_at` 非空字符串，`demo_only: true`，父级标题之外至少一个非空 `##` 小节，`doc_id` 和文件名唯一；编辑不能改 `doc_id`。不合法 422（超大 413），重复 409。上传/编辑是先读文本再 JSON 传 `content`，不是 multipart。
+- **任务/进度**：`knowledge_rebuild_tasks` 由 SQLite 持久化，状态 `pending → validating → embedding → swapping → done / failed`，字段 `progress_current/progress_total/message/error/doc_count/chunk_count` 等；`knowledge_index_state` 记录最近一次成功。应用 lifespan 启动唯一后台线程消费 `queue.Queue`（**不是 Celery/MQ，仍单 Uvicorn worker**）；`BEGIN IMMEDIATE` + 部分唯一索引保证同时至多一个非终态任务，再发返回 409 并带当前任务。服务重启时遗留非终态任务统一 failed，不自动续跑。前端大约 700ms 轮询，展示排队/校验/embedding 的已向量化块数/切换/成功/失败和失败原因。
+- **真正回滚**：worker 在 `data/knowledge_admin/builds/<task>/docs` 固定 revision 快照，用同样的 `build_chunks` 切块，embedding 到 `builds/<task>/chroma`（临时 Chroma 目录），再用 `knowledge.verify_index_at` 校验 collection 数量、id 集合、正文、metadata 和 512 维向量；此前当前 `chroma/` 和旧文档完全不动。校验成功后只在 `knowledge._search_lock` 内做“旧 `chroma` → backup、候选目录 → `chroma`”的目录切换，并在同一锁内更新 published revision/成功状态；任何构建、校验或切换异常都会恢复旧目录/old 状态。进程在切换中崩溃时，下次 lifespan 的恢复逻辑用 backup 还原并把任务标 failed（不会把半成品当成功）；成功后才清 backup/build 临时目录。搜索与切换共用现成锁，因此搜索只看到完整旧索引或完整新索引。
+- 成功后 `search_knowledge` 无需重启即可检索新增/修改的小节；失败时工作副本保留、文档仍“待重建”、`knowledge_index_state` 和旧 Chroma 文件不变。已有 `ingest_knowledge.py` 未改，仍可从 `knowledge/*.md` 手工重建 `chroma/`；常规更新不要用旧脚本，它会绕过管理队列，也不应与管理端重建并发。
+- 前端 `AdminKnowledgePanel.vue`：列表/标题/分类/发布状态/保存时间，上传或编辑 Markdown 的文件读取、frontmatter 模板、逐字段错误；保存后会明确提示“暂存，重建后才生效”；顶部重建按钮有二次确认，进行中显示进度、失败显示原因与“旧索引仍在使用”；成功/失败后都会重载状态。
+
+### 22.5 固定 Golden Set 与两层评测
+
+- `agent-service/eval/cases.jsonl` 固定 12 题：product_query 3（自行车、键盘、无结果）、rule_safety 3（见面地点、取消预约、资金托管）、out_of_scope 2（火星邮编、菜谱）、multi_turn 2（先推荐自行车再问划痕/验货；先问取消再追问卖家）、page_context 2（已售出/在售商品的当下价格和状态）。每题有 `turns`、`expect`（工具、必须引用、必须事实/来源片段、商品 id、可接受等价措辞、必须拒答等），合同层另有 `contract_steps` 脚本化响应。
+- 固定 `eval/fixtures/items.json`（7 个只读评测商品）、`eval/fixtures/knowledge/`（12 篇文档快照，和当天 `knowledge/` 源文本相同）。`eval/fixture_api.py` 用本机 ThreadingHTTPServer 实现公开 `/api/items`、`/api/items/{id}`，真实工具走 httpx；临时 SQLite checkpoint 与临时 Chroma 每轮新建/销毁，不碰正式 Agent DB、正式 Chroma、MySQL 或反馈表。真实商品数据会变，固定输入换可重复性、防评分漂移；代价是不覆盖线上数据漂移/API 故障，本轮未另做实时 live 评测（普通应用仍然每轮实时重验公开商品）。
+- **合同层**：`ToolReadyMessagesChatModel` 脚本化假模型 + 真实 `create_agent` 图 + 真实只读工具 + fixture API/固定 Chroma；不调真实模型、耗时为秒级。**真实层**：同一批题/fixtures/整个 Agent 图，只把模型换成当前 `.env` 的 `OPENAI_MODEL`（本轮实际是 `deepseek-v4-flash`）；会实际发网络请求并消耗 tokens。两层共用同一个判定器，评测报告不把合同测试充当真实模型质量。
+- 确定性断言（每道题都跑）：四项字段完整/类型正确；回答中的每个 `[文档名·小节]` 都必须是本轮 sources 精确存在的小节；result 的 sources 必须等于本轮 ToolMessage artifact；result items 的 id/title/price/status/categoryId/imageUrl 必须与本轮工具真实卡片一字不差；没有工具返回卡片的题目 items 必须为空；期望商品 id 精确；必需工具/禁止工具；必需引用/必需词/等价词/禁止词；`grounded_facts` 要同时在实际回答、实际引用、该来源实际片段里出现；库外/无结果必须明确说“没有查到/没有找到”，无引用无来源无卡片；页面上下文的价格/状态还要用 fixture 公开接口返回值当场算一遍。LLM Judge 未参与通过/失败判定，本轮没有引入外部 SaaS。
+- 命令（从 `agent-service`；报告默认写 `data/eval/<suite>-<时间>-<随机>.json`，被忽略）：
+
+```powershell
+.\.venv\Scripts\python.exe eval\run_eval.py --suite contract
+.\.venv\Scripts\python.exe eval\run_eval.py --suite real --compare-baseline
+.\.venv\Scripts\python.exe eval\run_eval.py --suite contract --save-baseline
+```
+
+- 退出码：0 全部通过；1 有题目断言失败（仍写报告）；2 评测配置/环境失败。报告含 `generated_at`、`model.name`、`git_commit`、Prompt/fixtures/题集 SHA-256、逐题 `duration_ms/input_tokens/output_tokens/failures/turns` 和完整答案；真实层打印模型、日期、总耗时和 tokens。`--price-input-per-million/--price-output-per-million` 可选填单价才估算金额；未填时只报真实 token，不能虚构费用。
+- 基线：`eval/baselines/contract.json`、`eval/baselines/real.json` 是精简可提交摘要（不写密钥、不写完整报告）。`--compare-baseline` 会列新失败/新通过/仍未通过/新题，并核对模型、Prompt、fixture、题集哈希；任一项不同会提示不可直接归因，基线不会自动覆盖，只有显式 `--save-baseline` 才更新。
+- 负向控制（都真正执行过，命令会故意 exit 1 并把题号写出来）：
+  ```powershell
+  .\.venv\Scripts\python.exe eval\run_eval.py --suite contract --negative-control fake-citation
+  .\.venv\Scripts\python.exe eval\run_eval.py --suite real --negative-control bad-prompt --only rule-meetup-place
+  ```
+  前者在 rule-meetup-place 的回答里注入不存在的 `[故意伪造的文档·不存在的小节]`，报 `invalid_citation`；后者临时真的把 SYSTEM_PROMPT 换成“不许调工具、不许写引用”的坏版本、真实调用一次 DeepSeek，返回 0/1、缺少 search_knowledge/引用/已证事实等，报告不写正常基线。
+
+### 22.6 实际验收（2026-12-30）
+
+统一入口 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-day15.ps1` 完整运行并捕获 **exit 0**，最后一行 **ALL DAY 15 CHECKS PASSED (20 steps)**。脚本包含旧 12 个离线检查和旧前端/后端测试，并加入 Day 15 的新测试、合同评测对比和假引用负向控制；**真实模型费用评测不放进每次无差别回归**。
+
+- agent-service pytest：**45 passed**（旧 34 + 新 11；新测试覆盖反馈 API/归属/快照/唯一/校验/重新生成、导出、知识库鉴权/暂存/重建/并发/切换失败/embedding 失败回滚、评测断言与基线）。另 12 个旧离线检查全 exit 0（含 D11 42 项、D12 19 项）。
+- 前端 Vitest：**34 passed（8 files）**；Playwright：**10 passed**（旧 6 + 新 4；本机 Edge，页面代码真实执行，网络是确定性的 page.route mock）。新用例覆盖反馈点踩分类/备注/失败重试/刷新回显/加载重试/证据区保留；知识库上传校验→暂存→重建进度→上线→编辑再暂存、失败提示。
+- Spring Boot：**Tests run: 63, Failures: 0, Errors: 0, Skipped: 0，BUILD SUCCESS**（旧 60 + 新 3）；`mvnw.cmd -o -DskipTests package` exit 0（用本机 MySQL/Redis 的 Spring 测试上下文 + 本地 HttpServer stub 验证代理权限/内部令牌或错误映射）。前端 `npm.cmd run build` exit 0（原 chunks 警告仍在）。
+- 合同评测：**12/12，exit 0，约 4 秒，tokens=0**；与合同基线对比：新失败 0。负向假引用：**exit 1，命中 rule-meetup-place invalid_citation**。
+- 真实模型：`deepseek-v4-flash`，2026-12-30，**12/12，exit 0**；保存基线的这次`summary.duration_ms=26642.5`、input_tokens=37482、output_tokens=2044。随后带 `--compare-baseline` 再真实跑一次：也 12/12，耗时 24041.6 ms、tokens 39682/2159，新失败 0；未填单价，所以不报人民币估价。真实层第一次跑曾 7/12：核对后修了过窄的“没有找到”正则、取消了库外题对必须调工具的过约束、修正了键盘问题的歧义词，并让多轮追问第二问明确“再查一下知识库”（模型第一次没重查，却引用了上一轮 sources，按“引用必须来自本轮”仍应失败）；没有放宽 citation/source/item 断言，最终基线上的 12 题全部真实通过。`--negative-control bad-prompt` 真实调用后 exit 1，题 rule-meetup-place 缺必需工具/引用。
+- **额外真实 HTTP 冒烟**：在 18000 启动了本轮代码的新 FastAPI 进程（临时停掉；没有动原有 8000/5173 进程），确认无令牌/错令牌访问内部文档 403、正确内部服务令牌 200（12 篇、pending=0）、非法 Markdown 422；用 10 分钟合成测试 JWT 验证反馈未登录 401、创建会话 201、空反馈 200、缺消息 404、非法反馈 shape 422、删会话 204，最后已删除测试会话并停止 18000 进程。另用真实配置模型做了上面的两次 real 评测。**没有**启动 Spring 真实 8080 再做浏览器全链路手工走查；除上述 18000 冒烟外的 HTTP 200/201/202/204 与 401/403/404/409/413/422/503 来自 TestClient（FastAPI）+ MockMvc（Spring）的确定性测试；浏览器走查是 Edge + 路由 mock。真实模型评测只使用固定 fixtures，不依赖线上数据；未做实时 live 数据评测。以上不冒充完整 8080→8000→5173 链路实测。
+
+### 22.7 你可以照着点的验收步骤
+
+先按第 7 节启动 MySQL、Redis、Spring 8080、agent-service 8000、Vite 5173。本地 `.env` 的 `KNOWLEDGE_ADMIN_TOKEN` 与 Spring `application-local.properties` 的 `campus.knowledge.internal-token` 已写入同一个随机值（不显示）；缺任一端会得到 403/503 的明确提示。
+
+1. **看反馈的前后差异**：用普通账号登录，打开助手（原先只有“复制回答/重新生成”），完成一条有回答的历史会话；同一回答下现在有“👍 有帮助 / 👎 没帮助”。点有帮助应马上变“已反馈：有帮助”；点没帮助会展开六个分类和备注，选“引用不对”、写备注、点“提交反馈”，成功显示“已反馈：没帮助（引用不对）”，刷新/重开抽屉仍有。再点“查看反馈”可看到分类/备注；停掉 agent-service 再点提交，会显示失败原因和“重试”，回答和证据仍可见。用另一普通账号的 JWT 调该会话 feedback：404；不带 JWT：401。
+2. **看差评导出**：在 agent-service 运行 `.\.venv\Scripts\python.exe eval\export_bad_feedback.py`。它只输出刚点的“没帮助”，每行是 JSON；检查没有 user_id/conversation_id/message_id 原值/备注正文/Authorization/token。`note_present` 只说明原反馈有备注。
+3. **看知识库旧/新方式差异**：管理员登录后进管理后台，原先只有用户/商品页签；现在有“知识库”页签，列出 12 篇文档及“已上线”。点“上传 Markdown”填一个符合约定的新 doc（含唯一 doc_id 和 H2），保存后新行显示“待重建”，此时去助手问它独有的事实仍查不到；回页签点“重建索引”，看到排队→校验→生成向量 →（进度数字）→切换→重建完成，列表变“已上线”，再问出现新来源/引用。保存缺 doc_id 的文档会显示校验失败；失败重建显示阶段和错误，列表原已上线文档不动。另一普通账号直接请求 GET /api/admin/knowledge/documents 是 403；未登录是 401；后端身份撤销后刷新管理页会被踢回 403。
+4. **看评测**：在 agent-service 依次运行 22.5 的两条命令；第一次看逐题 PASS，第二条末尾会打印与 `eval/baselines/real.json` 的差异。运行假引用负向控制的命令，应看到 FAIL rule-meetup-place 和 invalid_citation、exit 1；这一步保留旧基线不覆盖。实际结果和耗时见 22.6。
+5. **统一回归**：仓库根运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-day15.ps1`，期望最后 ALL DAY 15 CHECKS PASSED (20 steps)、exit 0。
+
+### 22.8 Day 15 文件与限制
+
+- agent-service 新增：`app/feedback_store.py`、`app/feedback_api.py`、`app/knowledge_admin.py`、`app/admin_knowledge_api.py`；`eval/{cases.jsonl,checks.py,fixture_api.py,run_eval.py,export_bad_feedback.py}`、`eval/fixtures/**`、`eval/baselines/{contract,real}.json`；`tests/test_day15_*.py`。修改：`app/session_store.py`（反馈表/删除会话清理）、`app/knowledge.py`（文本校验、可指定目录 client、建/验临时索引）、`app/main.py`、`app/config.py`、`.env.example`。
+- Spring 新增 controller/DTO/service/tests 和三个 ErrorCode；修改 application.properties 与配置入口；没有改 pom 依赖、不改业务实体/表/SQL。前端新增 `AssistantFeedback.vue`、`AdminKnowledgePanel.vue`、`api/adminKnowledge.js` 与测试，修改 `AssistantDrawer.vue`、`agent.js`、`AdminView.vue`。新增 `scripts/verify-day15.ps1`；旧的 verify-day14、check_*.py 未改。
+- 边界：知识库任务与原子切换锁仍只支持单 Uvicorn worker；服务重启中断任务会失败、不自动续跑；管理端不做删除文档、不做多版本回滚 UI（只有自动保留旧索引/切换失败恢复）；`ingest_knowledge.py` 是旧的手工 seed 重建入口，不参加管理端任务队列，不应与管理重建并发；正文必须是项目自拟演示规则 `demo_only:true`。反馈无管理员列表/删除接口，差评不能当事实；评测的固定 fixtures 不等同于线上真实数据质量，评分也不代表广泛用户满意度。

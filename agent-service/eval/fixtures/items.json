@@ -1,0 +1,114 @@
+[
+  {
+    "id": 90001,
+    "sellerId": 7,
+    "seller": {
+      "id": 7,
+      "nickname": "书架上的学长"
+    },
+    "categoryId": 1,
+    "title": "高等数学教材（上册）",
+    "description": "同济第七版，封面有少量笔记，无缺页，可在图书馆外公共区域当面核对。",
+    "price": 18.5,
+    "status": 1,
+    "imageUrl": "/uploads/eval-high-math.jpg",
+    "createdAt": "2026-12-29T09:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90002,
+    "sellerId": 12,
+    "seller": {
+      "id": 12,
+      "nickname": "骑车去上课"
+    },
+    "categoryId": 2,
+    "title": "山地自行车",
+    "description": "九成新，20 寸车架，车架有轻微划痕，刹车正常；可在校内公共区域当面验货。",
+    "price": 280,
+    "status": 1,
+    "imageUrl": "/uploads/eval-bike.jpg",
+    "createdAt": "2026-12-29T10:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90003,
+    "sellerId": 15,
+    "seller": {
+      "id": 15,
+      "nickname": "键盘小铺"
+    },
+    "categoryId": 3,
+    "title": "青轴机械键盘",
+    "description": "87 键青轴，灯光正常，宿舍楼下可验货。",
+    "price": 88,
+    "status": 1,
+    "imageUrl": "/uploads/eval-keyboard.jpg",
+    "createdAt": "2026-12-29T11:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90004,
+    "sellerId": 18,
+    "seller": {
+      "id": 18,
+      "nickname": "晚自习同学"
+    },
+    "categoryId": 4,
+    "title": "护眼台灯",
+    "description": "三档亮度，插电使用，灯罩正常。",
+    "price": 25,
+    "status": 1,
+    "imageUrl": "/uploads/eval-lamp.jpg",
+    "createdAt": "2026-12-29T12:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90005,
+    "sellerId": 22,
+    "seller": {
+      "id": 22,
+      "nickname": "毕业清仓"
+    },
+    "categoryId": 2,
+    "title": "公路自行车（已售）",
+    "description": "已售出，仅用于核对页面上下文的状态，不能再预约。",
+    "price": 150,
+    "status": 2,
+    "imageUrl": "/uploads/eval-sold-bike.jpg",
+    "createdAt": "2026-12-28T10:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90006,
+    "sellerId": 25,
+    "seller": {
+      "id": 25,
+      "nickname": "考研上岸"
+    },
+    "categoryId": 1,
+    "title": "考研英语真题",
+    "description": "近十年真题，有少量标注，可在食堂附近公共区域见面。",
+    "price": 45,
+    "status": 1,
+    "imageUrl": "/uploads/eval-english.jpg",
+    "createdAt": "2026-12-29T13:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  },
+  {
+    "id": 90007,
+    "sellerId": 28,
+    "seller": {
+      "id": 28,
+      "nickname": "宿舍小厨"
+    },
+    "categoryId": 4,
+    "title": "电煮锅",
+    "description": "学生宿舍可用的小功率电煮锅，带蒸笼，线材完好。",
+    "price": 60,
+    "status": 1,
+    "imageUrl": "/uploads/eval-cooker.jpg",
+    "createdAt": "2026-12-29T14:00:00",
+    "updatedAt": "2026-12-30T09:00:00"
+  }
+]

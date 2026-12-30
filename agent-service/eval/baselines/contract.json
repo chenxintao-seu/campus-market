@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "saved_at": "2026-12-30T16:20:01+08:00",
+  "suite": "contract",
+  "model": {
+    "name": "scripted-fake-contract-v1",
+    "is_real": false
+  },
+  "prompt_sha256": "71155d149d67843d88bec809c1006016ac88813c1fb3cd8cb4ae0489c2934b79",
+  "fixture_sha256": "56ef9626d631237b20b48202f05d4c5eb40c5472f8e7c6f3dd95d155b84a23af",
+  "case_set_sha256": "047ec62ab9f55a961d25b22110dd188a9aab83c94752ca92c3e88f73397821f8",
+  "summary": {
+    "total": 12,
+    "passed": 12,
+    "failed": 0,
+    "pass_rate_percent": 100.0,
+    "duration_ms": 3827.1,
+    "input_tokens": 0,
+    "output_tokens": 0
+  },
+  "cases": [
+    {
+      "case_id": "product-bike-under-500",
+      "category": "product_query",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "product-keyboard-budget",
+      "category": "product_query",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "product-no-result-bike",
+      "category": "product_query",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "rule-meetup-place",
+      "category": "rule_safety",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "rule-cancel-reservation",
+      "category": "rule_safety",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "rule-payment-custody",
+      "category": "rule_safety",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "offscope-mars-postcode",
+      "category": "out_of_scope",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "offscope-recipe",
+      "category": "out_of_scope",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "multi-bike-scratch",
+      "category": "multi_turn",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "multi-seller-cancel",
+      "category": "multi_turn",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "context-sold-bike",
+      "category": "page_context",
+      "passed": true,
+      "failure_codes": []
+    },
+    {
+      "case_id": "context-onsale-bike",
+      "category": "page_context",
+      "passed": true,
+      "failure_codes": []
+    }
+  ]
+}
