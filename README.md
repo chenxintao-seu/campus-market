@@ -1080,3 +1080,114 @@ npm.cmd run test:e2e
 - 处理中的重复请求返回 409 `IDEMPOTENCY_IN_PROGRESS`（没有新增可轮询的 status 接口）；前端只提示用户稍后手动重试，不自动轮询/自动重试。
 - 同一个 request_id 的重放仍先经过 chat 限流，超过 20 次/60 秒会先收到 429。
 - 单 worker `chat_lock` 和本地 SQLite 的边界不变；不是多实例架构。没有做幂等以外的扩展（流式、分页、写工具都没有）。
+
+
+## 21. Day 14：SSE 流式、历史分页、会话上下文与回答操作
+
+> 2026-12-30。Day 15 之前的最新实现说明；第 15–20 节保留为当时各天的时点记录。
+> 三块一起完成：A 流式与停止、B 历史分页 + 会话级商品上下文 + 回答操作。没有做反馈/评价、管理端知识库、质量评测、写工具/HITL。
+> 没有新增 Python/npm 依赖，没有改 Spring Boot 生产代码或 MySQL 业务表。旧 `POST /api/agent/chat` JSON、42 项契约、12 个旧离线自检继续通过。
+
+### 21.1 新增/扩展的 HTTP 接口
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/agent/chat/stream` | 与旧 `ChatRequest` 相同的 body，返回 `text/event-stream` |
+| POST | `/api/agent/chat/regenerate/stream` | 重新生成当前最后一条可见 assistant 回答（SSE） |
+| POST | `/api/agent/chat/regenerate` | 同一重新生成语义的 JSON 回退入口，响应含 `message_id`、`replaced_message_id` |
+| GET | `/api/agent/conversations/{id}/messages?limit=20&cursor=...` | 新分页读取；不传 `limit` 仍走旧全量接口 |
+| GET/PUT/DELETE | `/api/agent/conversations/{id}/context` | 读取、保存、清除“当前咨询商品”会话元数据 |
+
+重新生成 body：`{"conversation_id":"…","message_id":"…","item_id":38,"request_id":"…"}`。`item_id` 可省略，用了就还是本轮的显式覆盖；`request_id` 沿用旧格式。流式入口也要求 JWT：`Authorization: Bearer <token>`，身份只取验签后的 `user_id`。所有新接口仍先过同一份 chat 限流（按 JWT user_id，20 次/60 秒），重放也计数。
+
+### 21.2 SSE 事件
+
+`POST /api/agent/chat/stream` 的响应是 `text/event-stream; charset=utf-8`，每个事件为 `event: …`、`data: <JSON>`、空行结尾。
+
+| event | data（JSON） | 说明 |
+|---|---|---|
+| `delta` | `{"delta":"回答文本"}` | 只来自模型 assistant 正文的 text 增量；不发 reasoning/内部消息 |
+| `tool` | `{"call_id":"…","tool":"search_items","phase":"started|finished","status":"running|success|empty|error","args_summary":"…"}` | 只展示安全进度；finished 可再带 `result_summary` |
+| `evidence` | `{"sources":[…],"items":[…]}` | 最终证据；与最终历史同源 |
+| `done` | `answer/tool_trace/sources/items`，再带 `message_id`（普通聊天还有 `user_message_id`；重新生成带 `replaced_message_id`） | 成功结束，最终四字段与旧 JSON 的最终结构一致 |
+| `error` | `{"detail":"中文原因","code":"MODEL_TIMEOUT","status":504}` | 流开始后的可读错误；`status` 是额外的分类提示 |
+
+- 正常成功顺序：任意交错的 `delta`/`tool` → `evidence` → `done`；失败是 `delta`/tool 后以 `error` 结束。收到 `done` 后不再有业务事件。
+- 流响应发出前能确定的问题（无/坏 JWT、限流 429 的 `Retry-After`、会话/商品 404、旧式 422、幂等 409/503 等）仍是普通 HTTP JSON 错误。**响应已经以 200 开流后**，模型超时/模型故障、流式重生成的 `REGENERATE_NOT_LATEST`、流期间发现的 `TURN_IN_PROGRESS` 才通过 `event: error` 发，前端按 `code` 分类；JSON 的 `/chat/regenerate` 则把同类错误还原成 HTTP 状态。
+- 后端用 LangGraph `graph.astream(..., stream_mode=["messages","updates"])`：messages 模式也会给 `ToolMessage`，所以文本 delta 只取 `langgraph_node == "model"` 的 `AIMessage`/`AIMessageChunk` 的正文；`tool` 事件由 updates 中的工具调用和结果 artifact 生成，和旧 `tool_trace` 的最终值同源。没有泄露隐藏思维链。
+- `done` 的 answer、证据来自流完成后当前 checkpoint 里本轮新增消息的同一个 `extract_turn_evidence`；历史也读同一 checkpoint，因此证据与普通 JSON 一致。测试比对 done、分页历史和旧 JSON 契约。
+- 幂等：普通聊天（JSON 和流）共用同一 `payload_fingerprint`（conversation_id、trim 后 message、生效的 item_id），同 `request_id` 重放不调模型，只从 Redis 收据重建 SSE；流式重新生成用单独 `regenerate_fingerprint`（加 kind、message_id），同一个 id 换操作/换目标 → `IDEMPOTENCY_MISMATCH`，处理中重复/Redis 故障仍有原 409/503 code。普通聊天幂等收据保持旧的 4 字段结果；流式重放若因此缺 `message_id`，前端会重读最新分页页补齐，不编造 id。
+- 旧 `POST /api/agent/chat` body/response 未改：没有 `request_id` 时完全走旧行为；成功仍是 4 个键。
+
+### 21.3 流式原子提交、停止与重试
+
+- 当前安装的同步 `SqliteSaver` 不支持 `astream`（`NotImplementedError`）。因此旧 `/chat` 继续用原同步图，流式/重新生成另建使用官方 **`AsyncSqliteSaver`** 的图；它连接同一个 SQLite 文件，使用同一把 `chat_lock`。传递依赖 `aiosqlite 0.22.1` 已经安装，不新增依赖。异步图使用等价的 `async_trim_context`（同样的裁剪和商品上下文注入规则）；旧 `trim_context` 继续给它原来的同步图。
+- 流开始时先在锁内取“旧完整快照”。流成功完成并算出本轮证据后，先更新会话时间，再把本轮的最终四字段结果写幂等收据，最后才发 `evidence/done`。历史仍按原方式写在 LangGraph SQLite checkpoint。
+- 流中失败/断流/取消：把上一完整快照恢复为当前头（已有历史时 `aupdate_state(旧快照.config, {})`；第一轮之前没有 checkpoint 可拷时用 `adelete_thread` 回真正的空历史），并释放该 `request_id` 占位；不把半截回答或半轮问题留在当前历史。实验也确认只靠 `durability="exit"` 不够（取消后仍会留 user 快照），没有采用。用户“停止”后的当前页面部分回答按“已停止生成，本轮未保存”处理，不算正式历史；刷新不会出现。
+- 停止由前端 `AbortController` 触发；组件卸载、关闭抽屉、切会话、退出登录/401 都会 abort 或使旧请求 token 失效。用户点“停止”或普通失败后的“重试”沿用同一个 attempt 对象和 `request_id`（占位已释放，服务端允许同 id 重试）；编辑草稿才会清 attempt，下一次发送换新 id。
+- `AsyncSqliteSaver` 和同步 saver 仅在同一 Uvicorn worker 内由 `chat_lock` 串行，不能外推成多进程安全。
+
+### 21.4 历史分页：稳定游标
+
+- 不传 `limit`：调用原来的全量 `get_visible_history` 分支，响应仍是 `{conversation_id, messages}`；消息仍只有 `role/content`（`include_evidence=true` 时 assistant 只有原 5 个键）。**不增加 `message_id`/`next_cursor`**，所以旧 42 项契约不用改。
+- 传 `limit`（1–100，前端每页 20）：返回这一页（按时间正序），每条消息带 `message_id`，顶层带 `next_cursor`（没有更多为 `null`）；`include_evidence` 仍可用。只传 cursor 不传 limit → 422；非法/跨会话/篡改 cursor → 400；limit 越界 → 422。
+- 游标是**序号边界**，不是 message_id，也不是会随 append 变的数组下标：opaque base64url 内是 `{v:1, conversation_id, before}`，`before` 表示“本页之前共有多少条更早的可见消息”。当前页取 `H[max(0,before-limit):before]`；下一页边界取 start；start 为 0 时 `next_cursor=null`。相邻页是半开区间，不重叠不遗漏。
+- **稳定性证明**：发消息只把可见历史 `H` 变成 `H || A`，旧 `before` 之前的切片完全不变，所以保存的旧 `next_cursor` 仍返回完全相同的一页；重新生成只替换最后一条 assistant，可见消息数量和边界不变，旧 cursor 仍有效。测试实际在第一页后追加第 6 轮，再用旧 cursor 取到与追加前完全相同的页。游标不是授权凭证，仍先查会话归属。
+- 前端把消息 key 改为 `message.key`（基于 `message_id`），顶部“加载更早消息”用 cursor 追加到前面，按 `message_id` 去重；加载前记 `scrollHeight/scrollTop`，插入后补偿差值保持眼前内容不跳。新消息/流式追加/重新生成不重置 `next_cursor`。
+
+### 21.5 会话级商品上下文
+
+- SQLite 新增旁表 `conversation_contexts(conversation_id PRIMARY KEY, item_id CHECK>0, updated_at)`，`init_db()` 用 `CREATE TABLE IF NOT EXISTS` 自动补建；旧会话没有行就是 `null`。只存商品 id，标题/价格/卖家都是每次从公开接口取；不改 MySQL 业务表。
+- 响应形状：`{"conversation_id","context_item_id","available","item"}`；`item` 是公开白名单 id/title/price/status/categoryId/imageUrl。PUT 先验归属再用公开 `GET /api/items/{id}` 校验，成功才写；失败保留旧上下文。DELETE 幂等返回空上下文。
+- 商品后来被删除：GET context 返回 200、`context_item_id` 保留、`available:false,item:null`，方便用户看到失效并清除；聊天在模型前校验失败 → 404，**不静默清除**也不使用旧价格；公开接口不可达 → 503。清除按钮仍可用。
+- 每轮优先级：显式 `item_id`（旧一次性覆盖语义，不写回会话）> 会话保存 id > 无。没有显式 id 时自动用保存值；两条路径每轮都重新调公开 `GET /api/items/{id}` 并重新生成白名单上下文，前端不能把价格/卖家传进模型。测试把假商品价格从 10 改 20，模型收到的 system 中变为 20；显式 777 不改变保存的 501。
+- 上下文保存/清除和聊天取快照共用进程内 `chat_lock`（单 worker）；聊天开始抓取生效 id 后本轮不再改变，后续 PUT/DELETE 只影响下一轮；并发 PUT 最终写入者生效（last-writer-wins），删除会话时同时删上下文。仍不是跨进程锁。
+- 前端：详情页“问助手”只设置 `assistantState.pendingContextItem`，等当前会话就绪后 PUT 保存；全局悬浮入口不再清空，离开详情页也不再清空——这是 Day 14 有意的行为变化。刷新/切会话时 GET 恢复横幅；清除调 DELETE。待保存时横幅标明“待保存”，保存失败显示原因并回退到服务端值。前端每次发送带当前生效的 id，让 Day 13 的幂等指纹稳定。
+
+### 21.6 message_id、复制、停止、重新生成
+
+- 新分页和 SSE `done` 的可见 user/assistant 消息带 `message_id`，直接取 checkpoint 中持久化的 LangChain `message.id`；旧数据抽查 3 个会话的可见消息都有唯一 id（极旧/手工无 id 的消息用可见序号 `legacy-N` 兜底）。旧无 limit 历史不增加该字段。真实数据库没有重写或回填。
+- **复制回答**：`AssistantMessageActions.vue` 用浏览器 Clipboard API 复制该条 assistant 的 `content`，失败 ElMessage 提示；不请求后端、不复制证据/隐藏信息。
+- **停止**：见 21.3；SSE 的 AbortController 同时用于“停止生成”按钮、切会话/卸载等清理。
+- **重新生成**：不是前端重发消息。后端只接受当前最后一条可见 assistant 的 `message_id`，沿当前活动 checkpoint 的 parent 链找到“原 user 已写入、下一步待调用模型”的快照，用 `graph.astream(None, 该快照.config)` 继续。**不会新增 user 消息，也不会在 user 不变时悄悄追加第二条 assistant**；成功后当前历史里原位置只有新回答（新 `message_id`），旧分支仍作为 LangGraph 的历史分支留在 SQLite，但不再是当前可见历史；done 的 `replaced_message_id` 表明替换了哪条旧回答。旧 message_id/非当前最后一条 → `REGENERATE_NOT_LATEST`（409 code；SSE 在 200 流里发 error，JSON 回退接口返回 HTTP 409）。
+- 重新生成用会话当前保存的上下文并按常规公开重验；原回答当年用的临时 `item_id` 不会持久化恢复。它可带显式 `item_id` 覆盖当轮。成功后幂等收据保存完整结果（含 message_id/replaced_message_id），同 request_id 重放不再调模型；失败/停止恢复旧回答为当前头、保留原 message_id，同 id 重试可用；同 id 换目标/换操作 → MISMATCH。前端只有最新 assistant 且空闲时显示按钮；流式中在旧气泡位置显示“重新生成中…”，成功原地更新（不增 user 气泡），失败/停止恢复旧回答，旧 `next_cursor` 仍有效。
+- 注意：同一个 request_id 的普通聊天与重新生成属于不同载荷指纹；不要跨操作复用。重新生成不会改写 Spring/MySQL 的任何业务数据。
+
+### 21.7 前端回退边界与安全
+
+- 前端流读取在 `frontend/src/api/agent.js`：`fetch` POST + 请求头 `Authorization` / `Accept: text/event-stream`；JWT 不进 URL，不用 EventSource。`frontend/src/utils/sse.js` 是纯文本 SSE 解析器，按空行切事件、合并多行 data、支持 LF/CRLF 与跨块拆分；测试把整段流在每个字符/字节边界切开。`TextDecoder(stream:true)` 处理跨块 UTF-8。
+- 流失败回退：**浏览器没有 fetch/ReadableStream/TextDecoder、流接口 404/405/501 或非 SSE、fetch/读取/解析在收到 done 前失败（包括已收到半截 delta 但没有 done）** → 一次调用旧 JSON，仍用同一 attempt/request_id，输入锁保持，不自动生成新编号。服务端明确 SSE `error` 事件保留为分类错误，不自动二次调用模型；用户自己点“重试”同 id。用户 abort 的 AbortError 不回退。
+- 180 秒计时器对每个流式 attempt 生效；触发时 abort 并归为超时错误，仍可按原 id 手动重试。流式占位气泡有“生成中…”（重新生成是“重新生成中…”）；delta/tool 进度写到 Vue reactive proxy 后由 SafeMarkdown/AssistantEvidence 显示。`SafeMarkdown` 仍是受控渲染，**没有 v-html**；工具进度复用证据组件的 `running → 进行中` 状态。401 走共享的 `handleUnauthorized`（清 auth、登录失效提示、跳登录页）。
+- 旧 Playwright mock 没有 `next_cursor` 时按 null 处理；旧 e2e 的流接口 404 正常触发同 id 回退旧 JSON，3 条旧测试不改断言仍通过。
+
+### 21.8 新增/修改文件（Day 14）
+
+- agent-service 新增：`app/streaming.py`（SSE 编码、正文增量/消息 id 纯函数）；`tests/test_day14_stream.py`、`tests/test_day14_history_context.py`、`tests/test_day14_regenerate.py`。
+- agent-service 修改：`app/main.py`（流式、分页入口、上下文使用、重新生成、异步图、回滚）；`app/agent.py`（`include_message_id`、`AsyncSqliteSaver` 图、`async_trim_context`、重新生成快照查找）；`app/session_api.py`（分页、context API）；`app/session_store.py`（上下文表及 owner 限定 SQL）；`app/idempotency.py`（regenerate 指纹）；`app/tools.py`（公开卡片白名单 helper）。
+- frontend 新增：`src/utils/sse.js`、`src/components/AssistantMessageActions.vue`；`tests/unit/sseParser.spec.js`、`tests/unit/agentStream.spec.js`、`tests/unit/day14Attempt.spec.js`、`tests/unit/day14AgentError.spec.js`、`tests/e2e/assistant-day14.spec.js`。
+- frontend 修改：`src/api/agent.js`（流式 fetch、分页/上下文/重生成 API）、`src/api/http.js`（共享 401）、`src/components/AssistantDrawer.vue`、`src/composables/useChatAttempt.js`、`src/stores/assistant.js`、`src/utils/agentError.js`、`src/utils/agentEvidence.js`、`src/views/ItemDetailView.vue`。
+- 根目录新增 `scripts/verify-day14.ps1`（18 步，内容为 Day 13 的同一套步骤 + 自动包含新用例）；旧 `scripts/verify-day13.ps1` 未改。README 本节。没有改 `backend/` 生产代码、MySQL DDL、旧 `check_*.py`。
+
+### 21.9 实际验收（2026-12-30）
+
+在仓库根执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-day14.ps1`。
+
+结果：**exit 0，`ALL DAY 14 CHECKS PASSED (18 steps)`**。
+
+- pytest：**34 passed**（旧 22 + 新 12）。新测试覆盖：真实 `TestClient` + 临时 SQLite + 假流式模型的 SSE 事件/重放/工具证据；模型流中途失败后回滚与同 id 重试；直接取消 async generator 后历史为空、锁/Redis 占位释放；已有完整轮次后的恢复；旧 JSON 与流式共享历史；分页追加旧 cursor 稳定/不重不漏/跨会话非法；上下文持久化、价格重验、显式覆盖不落库、商品删除、越权 404、清除/删会话；重新生成无新 user、只准最新、`replaced_message_id`、失败恢复、同 id 重放/冲突、JSON 回退与 HTTP 409。
+- Vitest：**31 passed**（旧 17 + 新 14；7 个文件）。覆盖 SSE 解析器在每字符/CRLF 边界、TextDecoder 跨字节 UTF-8、fetch 请求头/无 URL token、SSE error status、404 可回退、无 done 也标可回退、abort 不回退、分页/上下文/重新生成 API、regen attempt、错误分类。
+- Playwright：**6 passed**（旧 3 + 新 3）真实本机 Edge、真实 Vue 页面代码，网络为 `page.route`/可控 `fetch+ReadableStream` mock：流式重生成气泡替换 + 工具进度 + 剪切板 + 旧回答消失 + 不增 user + 上下文横幅/清除；生成中→停止（记录 abort）→同 request_id 手动重试；顶部加载更早消息 20→30 条、不重复、滚动高度补偿。
+- 旧 12 个离线自检全部 exit 0：`check_d11_contract.py` 42 项、`check_d12_rate_limit.py` 19 项，其余同上次；未改旧自检。
+- `npm.cmd run build` exit 0（1698 modules；仅原有 >500KB chunk 警告）；后端 `mvnw.cmd -o test`：**Tests run: 60, Failures: 0, Errors: 0, Skipped: 0，BUILD SUCCESS**；`mvnw.cmd -o -DskipTests package` exit 0。pytest/vitest/playwright 的退出码都为 0，统一脚本最后 exit 0。
+- 新测试只用临时 SQLite / 合成 user_id / 真实本机 Redis（旧 fixture 清理本次前缀）；Playwright 不写 MySQL/Redis。本轮**没有**启动真实 8080/8000 服务做 HTTP 冒烟，**没有**跑需要真实模型的 `check_d9_e2e.py/check_rag_e2e.py` 等长套件；SSE 的浏览器测试用受控 mock，未验证真实 DeepSeek 流式与 Vite 代理到 8000 的整链路。这些不能冒充已验证。
+
+### 21.10 已知边界与未做
+
+- 仍然只支持单 Uvicorn worker：`chat_lock` 是进程内 threading.Lock；同步/异步两个 checkpointer 连接通过它串行，跨进程/多实例没有分布式锁。SQLite checkpoint 的大小/并发仍不是多用户服务级方案。
+- 只有最新可见 assistant 可重新生成；旧回答的 checkpoint 分支保留（不在当前历史，不另做清理/版本列表）。不支持任意选历史答案分叉。
+- 游标是当前可见历史的绝对序号边界：追加消息稳定、尾部替换数量不变时稳定；如果未来实现任意中间删除/插入/分叉改变前缀，需要另换带历史锚点/版本的游标。
+- 停止/断流后不入库部分回答；当前页面的临时气泡按“未保存”处理。以后若想保留半截内容需要另设计持久化和恢复协议。
+- 上下文只在单会话一行、存商品 id；当前只保留一个“当前咨询商品”，不支持同时多个商品上下文/历史会话级切换；每轮都查公开接口。商品删除后需用户清除或显式换商品；不会自动恢复旧价格。
+- 普通聊天幂等的 Redis 收据仍只保存旧的 4 字段结果，没有存 message_id；流式重放缺 message_id 时前端重读最新分页页（旧 e2e mock 返回空页时保留已展示的临时结果）。
+- 回退是传输层/能力层的一次降级，不是无限重试；服务端明确 error 后用原错误 UX + 手动同 id 重试。没有做 SSE 断线自动重连/Last-Event-ID/消息序号事件。
+- 本轮没有做反馈/评价、管理端知识库、质量评测、写工具/HITL 等范围外能力。

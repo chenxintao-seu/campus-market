@@ -1,4 +1,5 @@
 const STATUS_META = {
+  running: { label: '进行中', type: 'warning' },
   success: { label: '成功', type: 'success' },
   empty: { label: '无结果', type: 'info' },
   error: { label: '失败', type: 'danger' },

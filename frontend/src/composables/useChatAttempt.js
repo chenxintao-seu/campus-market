@@ -25,8 +25,20 @@ export function useChatAttempt(createRequestId = defaultCreateRequestId) {
   function beginNew({ conversationId, message, itemId = null }) {
     retryAttempt.value = null
     return Object.freeze({
+      kind: 'send',
       conversationId,
       message,
+      itemId: normalizeItemId(itemId),
+      requestId: createRequestId(),
+    })
+  }
+
+  function beginRegenerate({ conversationId, messageId, itemId = null }) {
+    retryAttempt.value = null
+    return Object.freeze({
+      kind: 'regenerate',
+      conversationId,
+      messageId,
       itemId: normalizeItemId(itemId),
       requestId: createRequestId(),
     })
@@ -44,5 +56,5 @@ export function useChatAttempt(createRequestId = defaultCreateRequestId) {
     retryAttempt.value = null
   }
 
-  return { retryAttempt, beginNew, rememberFailure, getRetryAttempt, clearAttempt }
+  return { retryAttempt, beginNew, beginRegenerate, rememberFailure, getRetryAttempt, clearAttempt }
 }

@@ -5,18 +5,29 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { authState } from '../stores/auth'
 import { assistantState, clearAssistantContext, openAssistant } from '../stores/assistant'
 import {
+  AGENT_CHAT_TIMEOUT_MS,
+  AGENT_HISTORY_PAGE_SIZE,
+  clearConversationContext,
   createConversation,
   deleteConversation,
   getAgentErrorMessage,
-  getConversationMessages,
+  getConversationContext,
+  getConversationMessagesPage,
+  isStreamFallbackError,
   listConversations,
   renameConversation,
+  saveConversationContext,
   sendChatMessage,
+  sendRegenerateMessage,
+  streamChatMessage,
+  streamRegenerateMessage,
+  supportsAgentStreaming,
 } from '../api/agent'
 import { useChatAttempt } from '../composables/useChatAttempt'
 import { classifyAgentError } from '../utils/agentError'
 import SafeMarkdown from './SafeMarkdown.vue'
 import AssistantEvidence from './AssistantEvidence.vue'
+import AssistantMessageActions from './AssistantMessageActions.vue'
 
 const SUGGESTIONS = [
   '帮我找 500 元内的在售自行车',
@@ -34,19 +45,30 @@ const messages = ref([])
 const draft = ref('')
 const loadingConversations = ref(false)
 const loadingMessages = ref(false)
+const loadingOlderMessages = ref(false)
+const nextCursor = ref(null)
 const creatingConversation = ref(false)
 const deletingConversation = ref(false)
 const sending = ref(false)
+const streaming = ref(false)
 const conversationsError = ref('')
 const historyError = ref('')
 const sendError = ref('')
-const { retryAttempt, beginNew, rememberFailure, getRetryAttempt, clearAttempt } = useChatAttempt()
+const contextBusy = ref(false)
+const contextError = ref('')
+const { retryAttempt, beginNew, beginRegenerate, rememberFailure, getRetryAttempt, clearAttempt } = useChatAttempt()
 const retryCooldownSeconds = ref(0)
 let retryCooldownTimer = null
 
 const messageListEl = ref(null)
 const inputRef = ref(null)
 let workspaceEpoch = 0
+let messageKeySeq = 0
+let activeRequestToken = 0
+let activeController = null
+let stopRequested = false
+let requestTimedOut = false
+let skipNextAutoScroll = false
 
 const isLoading = computed(() => loadingConversations.value || loadingMessages.value)
 const activeConversation = computed(
@@ -55,7 +77,6 @@ const activeConversation = computed(
 const canSelectConversation = computed(
   () => conversations.value.length > 0
     && !isLoading.value
-    && !sending.value
     && !creatingConversation.value
     && !deletingConversation.value,
 )
@@ -65,6 +86,7 @@ const canManageConversations = computed(
 const canType = computed(
   () => Boolean(authState.token && activeConversationId.value)
     && !isLoading.value
+    && !loadingOlderMessages.value
     && !sending.value
     && !historyError.value
     && !conversationsError.value,
@@ -78,6 +100,152 @@ const composerPlaceholder = computed(() => {
   if (sending.value) return '正在等待回答…'
   return '问问商品或交易规则，例如：500 元内有自行车吗？'
 })
+
+const latestAssistantMessageId = computed(() => {
+  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
+    const message = messages.value[index]
+    if (message.role === 'assistant' && message.message_id) return message.message_id
+  }
+  return null
+})
+const displayedContextItem = computed(
+  () => assistantState.pendingContextItem || assistantState.contextItem || null,
+)
+const contextTitle = computed(() => {
+  const item = displayedContextItem.value
+  return item ? (item.title || ('#' + item.id)) : ''
+})
+const contextNote = computed(() => {
+  if (assistantState.pendingContextItem) {
+    return contextBusy.value
+      ? '正在用公开商品接口校验并保存到当前会话…'
+      : '待保存到当前会话，后端会重新校验公开商品信息'
+  }
+  if (assistantState.contextItem?.unavailable) return '该商品不存在或已下架，请清除后重新选择'
+  return '只发送商品 ID，公开资料由后端在每轮重新校验'
+})
+
+function makeLocalKey(prefix = 'local') {
+  messageKeySeq += 1
+  return prefix + '-' + messageKeySeq
+}
+
+function normalizeHistoryMessage(item) {
+  const messageId = typeof item?.message_id === 'string' && item.message_id ? item.message_id : null
+  return {
+    key: messageId ? 'server:' + messageId : makeLocalKey('history'),
+    message_id: messageId,
+    role: item?.role === 'assistant' ? 'assistant' : 'user',
+    content: typeof item?.content === 'string' ? item.content : '',
+    tool_trace: Array.isArray(item?.tool_trace) ? item.tool_trace : [],
+    sources: Array.isArray(item?.sources) ? item.sources : [],
+    items: Array.isArray(item?.items) ? item.items : [],
+    streaming: false,
+    regenerating: false,
+  }
+}
+
+function makeOptimisticUser(text) {
+  return {
+    key: makeLocalKey('user'), role: 'user', content: text, message_id: null,
+    tool_trace: [], sources: [], items: [], streaming: false, regenerating: false,
+  }
+}
+
+function makeStreamingAssistant() {
+  return {
+    key: makeLocalKey('assistant'), role: 'assistant', content: '', message_id: null,
+    tool_trace: [], sources: [], items: [], streaming: true, regenerating: false,
+  }
+}
+
+function applyAssistantResult(message, data) {
+  message.content = typeof data?.answer === 'string' && data.answer.trim()
+    ? data.answer
+    : '没有收到有效回复，请重试。'
+  message.tool_trace = Array.isArray(data?.tool_trace) ? data.tool_trace : []
+  message.sources = Array.isArray(data?.sources) ? data.sources : []
+  message.items = Array.isArray(data?.items) ? data.items : []
+  if (typeof data?.message_id === 'string' && data.message_id) message.message_id = data.message_id
+  message.streaming = false
+  message.regenerating = false
+}
+
+function snapshotAssistant(message) {
+  return {
+    content: message.content,
+    tool_trace: message.tool_trace,
+    sources: message.sources,
+    items: message.items,
+    message_id: message.message_id,
+  }
+}
+
+function restoreAssistant(message, snapshot) {
+  message.content = snapshot.content
+  message.tool_trace = snapshot.tool_trace
+  message.sources = snapshot.sources
+  message.items = snapshot.items
+  message.message_id = snapshot.message_id
+  message.streaming = false
+  message.regenerating = false
+}
+
+function applyToolProgress(message, payload) {
+  if (!payload || typeof payload !== 'object') return
+  const callId = typeof payload.call_id === 'string' && payload.call_id ? payload.call_id : ''
+  const toolName = typeof payload.tool === 'string' && payload.tool ? payload.tool : '未知工具'
+  if (payload.phase === 'started') {
+    const existing = message.tool_trace.find((event) => event?.call_id === callId && typeof event?.result !== 'string')
+    const entry = {
+      tool: toolName,
+      call_id: callId || null,
+      status: typeof payload.status === 'string' ? payload.status : 'running',
+      args_summary: typeof payload.args_summary === 'string' ? payload.args_summary : '',
+    }
+    if (existing) Object.assign(existing, entry)
+    else message.tool_trace.push(entry)
+  } else if (payload.phase === 'finished') {
+    const entry = {
+      tool: toolName,
+      call_id: callId || null,
+      status: typeof payload.status === 'string' ? payload.status : 'unknown',
+      result: typeof payload.result_summary === 'string' ? payload.result_summary : '',
+    }
+    const index = message.tool_trace.findIndex((event) => event?.call_id === callId && typeof event?.result === 'string')
+    if (index === -1) message.tool_trace.push(entry)
+    else message.tool_trace.splice(index, 1, entry)
+  }
+}
+
+function applyStreamEvent(message, received) {
+  if (received.event === 'delta' && typeof received.data?.delta === 'string') {
+    message.content += received.data.delta
+  } else if (received.event === 'tool') {
+    applyToolProgress(message, received.data)
+  } else if (received.event === 'evidence') {
+    if (Array.isArray(received.data?.sources)) message.sources = received.data.sources
+    if (Array.isArray(received.data?.items)) message.items = received.data.items
+  }
+}
+
+function hasVisibleProgress(message) {
+  return message.tool_trace.length > 0 || message.sources.length > 0 || message.items.length > 0
+}
+
+function canRegenerateFor(message) {
+  return Boolean(
+    message
+    && message.role === 'assistant'
+    && message.message_id
+    && message.message_id === latestAssistantMessageId.value
+    && !sending.value
+    && !streaming.value
+    && !loadingMessages.value
+    && !loadingOlderMessages.value
+    && !historyError.value
+  )
+}
 
 async function scrollToBottom() {
   await nextTick()
@@ -113,21 +281,35 @@ function clearSendFailure() {
   stopRetryCooldown()
 }
 
+function invalidateActiveRequest() {
+  activeRequestToken += 1
+  if (activeController) {
+    try { activeController.abort() } catch { /* 已经结束的 controller 无影响 */ }
+    activeController = null
+  }
+  sending.value = false
+  streaming.value = false
+}
+
 function resetWorkspace() {
   workspaceEpoch += 1
+  invalidateActiveRequest()
   clearAssistantContext()
   conversations.value = []
   activeConversationId.value = ''
   messages.value = []
   draft.value = ''
+  nextCursor.value = null
   conversationsError.value = ''
   historyError.value = ''
-  clearSendFailure()
+  contextError.value = ''
+  contextBusy.value = false
   loadingConversations.value = false
   loadingMessages.value = false
+  loadingOlderMessages.value = false
   creatingConversation.value = false
   deletingConversation.value = false
-  sending.value = false
+  clearSendFailure()
 }
 
 function handleLauncherClick() {
@@ -139,33 +321,125 @@ function handleLauncherClick() {
   openAssistant()
 }
 
+function setContextFromServer(payload) {
+  const id = Number.isInteger(payload?.context_item_id) ? payload.context_item_id : null
+  if (id !== null && payload?.item && typeof payload.item === 'object') {
+    assistantState.contextItem = { ...payload.item, id, unavailable: false }
+  } else if (id !== null) {
+    assistantState.contextItem = { id, title: '', unavailable: true }
+  } else {
+    assistantState.contextItem = null
+  }
+}
+
+async function applyPendingContext(epoch, conversationId) {
+  const pending = assistantState.pendingContextItem
+  if (!pending || contextBusy.value) return
+  contextBusy.value = true
+  contextError.value = ''
+  try {
+    const payload = await saveConversationContext(conversationId, pending.id)
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    setContextFromServer(payload)
+    if (assistantState.pendingContextItem?.id === pending.id) assistantState.pendingContextItem = null
+  } catch (error) {
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    if (error.response?.status === 401) return
+    if (assistantState.pendingContextItem?.id === pending.id) assistantState.pendingContextItem = null
+    contextError.value = getAgentErrorMessage(error, '商品上下文保存失败，请稍后重试。')
+  } finally {
+    if (epoch === workspaceEpoch) contextBusy.value = false
+  }
+}
+
+async function loadContextForActive(epoch = workspaceEpoch) {
+  const conversationId = activeConversationId.value
+  if (!conversationId) {
+    assistantState.contextItem = null
+    contextError.value = ''
+    return
+  }
+  if (assistantState.pendingContextItem) {
+    await applyPendingContext(epoch, conversationId)
+    return
+  }
+  contextError.value = ''
+  try {
+    const payload = await getConversationContext(conversationId)
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    setContextFromServer(payload)
+  } catch (error) {
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    if (error.response?.status === 401) return
+    if (error.response?.status !== 404) {
+      contextError.value = getAgentErrorMessage(error, '商品上下文加载失败，请稍后重试。')
+    }
+  }
+}
+
 async function loadMessagesForActive(epoch = workspaceEpoch) {
   const conversationId = activeConversationId.value
   if (!conversationId) {
     messages.value = []
+    nextCursor.value = null
     historyError.value = ''
+    assistantState.contextItem = null
+    contextError.value = ''
     return
   }
   loadingMessages.value = true
   historyError.value = ''
   clearSendFailure()
   messages.value = []
+  nextCursor.value = null
   try {
-    const list = await getConversationMessages(conversationId)
+    const page = await getConversationMessagesPage(conversationId, { limit: AGENT_HISTORY_PAGE_SIZE })
     if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
-    messages.value = list.map((item) => ({
-      role: item.role,
-      content: typeof item.content === 'string' ? item.content : '',
-      tool_trace: Array.isArray(item.tool_trace) ? item.tool_trace : [],
-      sources: Array.isArray(item.sources) ? item.sources : [],
-      items: Array.isArray(item.items) ? item.items : [],
-    }))
+    messages.value = page.messages.map(normalizeHistoryMessage)
+    nextCursor.value = page.nextCursor
   } catch (error) {
     if (epoch !== workspaceEpoch) return
     if (error.response?.status === 401) return
     historyError.value = getAgentErrorMessage(error, '历史记录加载失败，请稍后重试。')
   } finally {
     if (epoch === workspaceEpoch) loadingMessages.value = false
+  }
+  if (epoch === workspaceEpoch && conversationId === activeConversationId.value && !historyError.value) {
+    await loadContextForActive(epoch)
+  }
+}
+
+async function loadOlderMessages() {
+  const epoch = workspaceEpoch
+  const conversationId = activeConversationId.value
+  const cursor = nextCursor.value
+  if (!conversationId || !cursor || loadingMessages.value || loadingOlderMessages.value) return
+  const el = messageListEl.value
+  const previousHeight = el ? el.scrollHeight : 0
+  const previousTop = el ? el.scrollTop : 0
+  loadingOlderMessages.value = true
+  try {
+    const page = await getConversationMessagesPage(conversationId, { cursor, limit: AGENT_HISTORY_PAGE_SIZE })
+    if (epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    const known = new Set(messages.value.map((message) => message.message_id).filter(Boolean))
+    const older = page.messages
+      .filter((item) => !item.message_id || !known.has(item.message_id))
+      .map(normalizeHistoryMessage)
+    if (older.length) {
+      skipNextAutoScroll = true
+      messages.value = [...older, ...messages.value]
+      await nextTick()
+      if (epoch === workspaceEpoch && conversationId === activeConversationId.value && messageListEl.value) {
+        messageListEl.value.scrollTop = previousTop + (messageListEl.value.scrollHeight - previousHeight)
+      }
+    }
+    nextCursor.value = page.nextCursor
+  } catch (error) {
+    if (epoch !== workspaceEpoch) return
+    if (error.response?.status === 401) return
+    ElMessage.error(getAgentErrorMessage(error, '加载更早消息失败，请稍后重试。'))
+  } finally {
+    if (epoch === workspaceEpoch && conversationId === activeConversationId.value) loadingOlderMessages.value = false
   }
 }
 
@@ -185,7 +459,10 @@ async function loadConversationsAndActive() {
       await loadMessagesForActive(epoch)
     } else {
       messages.value = []
+      nextCursor.value = null
       historyError.value = ''
+      assistantState.contextItem = null
+      contextError.value = ''
     }
   } catch (error) {
     if (epoch !== workspaceEpoch) return
@@ -197,9 +474,12 @@ async function loadConversationsAndActive() {
 }
 
 async function handleConversationChange() {
-  if (sending.value) return
+  if (creatingConversation.value || deletingConversation.value) return
+  if (sending.value || streaming.value) invalidateActiveRequest()
   draft.value = ''
   clearSendFailure()
+  assistantState.contextItem = null
+  contextError.value = ''
   await loadMessagesForActive()
 }
 
@@ -219,11 +499,15 @@ async function handleNewConversation() {
     ]
     activeConversationId.value = created.conversation_id
     messages.value = []
+    nextCursor.value = null
     historyError.value = ''
     conversationsError.value = ''
+    contextError.value = ''
+    assistantState.contextItem = null
     draft.value = ''
     await nextTick()
     inputRef.value?.focus?.()
+    void loadContextForActive(epoch)
     return created
   } catch (error) {
     if (epoch !== workspaceEpoch || error.response?.status === 401) return null
@@ -256,7 +540,10 @@ async function handleDeleteConversation() {
     conversations.value = conversations.value.filter((item) => item.conversation_id !== conversationId)
     activeConversationId.value = conversations.value[0]?.conversation_id || ''
     messages.value = []
+    nextCursor.value = null
     historyError.value = ''
+    contextError.value = ''
+    assistantState.contextItem = null
     clearSendFailure()
     draft.value = ''
     ElMessage.success('会话已删除')
@@ -296,35 +583,128 @@ async function refreshAfterSend(conversationId, text) {
   }
 }
 
-async function performSend(attempt) {
-  if (sending.value) return
+async function reconcileLatestHistory(conversationId, requestToken) {
+  try {
+    const page = await getConversationMessagesPage(conversationId, { limit: AGENT_HISTORY_PAGE_SIZE })
+    if (requestToken !== activeRequestToken || conversationId !== activeConversationId.value) return
+    if (page.messages.length > 0) {
+      messages.value = page.messages.map(normalizeHistoryMessage)
+      nextCursor.value = page.nextCursor
+    }
+  } catch (error) {
+    if (error.response?.status === 401) return
+  }
+}
+
+async function performAttempt(attempt) {
+  if (sending.value || attempt.conversationId !== activeConversationId.value) return
   const epoch = workspaceEpoch
+  const conversationId = attempt.conversationId
+  const requestToken = ++activeRequestToken
   sending.value = true
+  streaming.value = false
+  stopRequested = false
+  requestTimedOut = false
   sendError.value = ''
   stopRetryCooldown()
-  messages.value.push({ role: 'user', content: attempt.message, tool_trace: [], sources: [], items: [] })
+
+  let optimisticUser = null
+  let assistant = null
+  let regenBackup = null
+  if (attempt.kind === 'regenerate') {
+    assistant = messages.value.find((message) => message.role === 'assistant' && message.message_id === attempt.messageId)
+    if (!assistant) {
+      sending.value = false
+      clearAttempt()
+      sendError.value = '找不到要重新生成的回答，请刷新会话后再试。'
+      return
+    }
+    regenBackup = snapshotAssistant(assistant)
+    assistant.content = ''
+    assistant.tool_trace = []
+    assistant.sources = []
+    assistant.items = []
+    assistant.streaming = true
+    assistant.regenerating = true
+  } else {
+    optimisticUser = makeOptimisticUser(attempt.message)
+    assistant = makeStreamingAssistant()
+    messages.value.push(optimisticUser, assistant)
+    // 从 reactive 数组重新取 proxy；直接改 push 前的原始对象不会触发 Vue 更新。
+    optimisticUser = messages.value[messages.value.length - 2]
+    assistant = messages.value[messages.value.length - 1]
+  }
+
+  const controller = new AbortController()
+  activeController = controller
+  let timeoutId = setTimeout(() => {
+    if (requestToken === activeRequestToken) {
+      requestTimedOut = true
+      controller.abort()
+    }
+  }, AGENT_CHAT_TIMEOUT_MS)
+
+  const clearStreamTimer = () => {
+    if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null }
+  }
+  const onEvent = (received) => {
+    if (requestToken !== activeRequestToken || epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    applyStreamEvent(assistant, received)
+  }
+  const revertFailedAttempt = () => {
+    if (attempt.kind === 'regenerate') {
+      restoreAssistant(assistant, regenBackup)
+    } else {
+      messages.value = messages.value.filter((message) => message.key !== optimisticUser.key && message.key !== assistant.key)
+    }
+    streaming.value = false
+  }
+
   try {
-    const data = await sendChatMessage(
-      attempt.conversationId,
-      attempt.message,
-      attempt.itemId ?? null,
-      attempt.requestId,
-    )
-    if (epoch !== workspaceEpoch || attempt.conversationId !== activeConversationId.value) return
-    messages.value.push({
-      role: 'assistant',
-      content: typeof data?.answer === 'string' && data.answer.trim() ? data.answer : '没有收到有效回复，请重试。',
-      tool_trace: Array.isArray(data?.tool_trace) ? data.tool_trace : [],
-      sources: Array.isArray(data?.sources) ? data.sources : [],
-      items: Array.isArray(data?.items) ? data.items : [],
-    })
+    let data
+    if (supportsAgentStreaming()) {
+      streaming.value = true
+      try {
+        data = attempt.kind === 'regenerate'
+          ? await streamRegenerateMessage(conversationId, attempt.messageId, attempt.itemId ?? null, attempt.requestId, { signal: controller.signal, onEvent })
+          : await streamChatMessage(conversationId, attempt.message, attempt.itemId ?? null, attempt.requestId, { signal: controller.signal, onEvent })
+      } catch (error) {
+        if (!isStreamFallbackError(error)) throw error
+        // 只在浏览器不支持或流式传输在业务事件前失败时，用同一 attempt 回退旧 JSON。
+        streaming.value = false
+        clearStreamTimer()
+        if (attempt.kind === 'regenerate') restoreAssistant(assistant, regenBackup)
+        else { assistant.content = ''; assistant.tool_trace = []; assistant.sources = []; assistant.items = [] }
+        data = attempt.kind === 'regenerate'
+          ? await sendRegenerateMessage(conversationId, attempt.messageId, attempt.itemId ?? null, attempt.requestId)
+          : await sendChatMessage(conversationId, attempt.message, attempt.itemId ?? null, attempt.requestId)
+      }
+    } else {
+      data = attempt.kind === 'regenerate'
+        ? await sendRegenerateMessage(conversationId, attempt.messageId, attempt.itemId ?? null, attempt.requestId)
+        : await sendChatMessage(conversationId, attempt.message, attempt.itemId ?? null, attempt.requestId)
+    }
+    if (requestToken !== activeRequestToken || epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    applyAssistantResult(assistant, data)
+    if (attempt.kind === 'send') {
+      if (optimisticUser && typeof data?.user_message_id === 'string') optimisticUser.message_id = data.user_message_id
+      if (!assistant.message_id) await reconcileLatestHistory(conversationId, requestToken)
+    }
     clearAttempt()
-    void refreshAfterSend(attempt.conversationId, attempt.message)
+    if (attempt.kind === 'send') void refreshAfterSend(conversationId, attempt.message)
   } catch (error) {
-    if (epoch !== workspaceEpoch) return
-    if (messages.value[messages.value.length - 1]?.role === 'user') messages.value.pop()
+    if (requestToken !== activeRequestToken || epoch !== workspaceEpoch || conversationId !== activeConversationId.value) return
+    if (stopRequested) {
+      revertFailedAttempt()
+      sendError.value = attempt.kind === 'regenerate' ? '已停止重新生成，原回答保留。' : '已停止生成，本轮未保存。'
+      rememberFailure(attempt)
+      return
+    }
+    revertFailedAttempt()
     if (error.response?.status === 401) return
-    const info = classifyAgentError(error, '发送失败，请检查网络或服务状态后重试。')
+    const info = requestTimedOut
+      ? classifyAgentError({ code: 'ECONNABORTED' }, '等待回答超时，请稍后重试。')
+      : classifyAgentError(error, '发送失败，请检查网络或服务状态后重试。')
     sendError.value = info.message
     if (info.retryable) {
       rememberFailure(attempt)
@@ -334,7 +714,12 @@ async function performSend(attempt) {
       stopRetryCooldown()
     }
   } finally {
-    if (epoch === workspaceEpoch) sending.value = false
+    clearStreamTimer()
+    if (requestToken === activeRequestToken) {
+      sending.value = false
+      streaming.value = false
+      if (activeController === controller) activeController = null
+    }
   }
 }
 
@@ -347,9 +732,9 @@ async function handleSend() {
   const attempt = beginNew({
     conversationId: activeConversationId.value,
     message: text,
-    itemId: assistantState.contextItem?.id ?? null,
+    itemId: displayedContextItem.value?.id ?? null,
   })
-  await performSend(attempt)
+  await performAttempt(attempt)
 }
 
 async function retryFailedSend() {
@@ -359,13 +744,50 @@ async function retryFailedSend() {
     clearSendFailure()
     return
   }
-  await performSend(attempt)
+  await performAttempt(attempt)
 }
 
-function handleClearContext() {
-  if (sending.value) return
-  clearAssistantContext()
-  clearSendFailure()
+function handleRegenerate(message) {
+  if (!canRegenerateFor(message)) return
+  const attempt = beginRegenerate({
+    conversationId: activeConversationId.value,
+    messageId: message.message_id,
+    itemId: displayedContextItem.value?.id ?? null,
+  })
+  void performAttempt(attempt)
+}
+
+function stopGeneration() {
+  if (!streaming.value || !activeController) return
+  stopRequested = true
+  activeController.abort()
+}
+
+async function handleClearContext() {
+  if (sending.value || contextBusy.value) return
+  const conversationId = activeConversationId.value
+  if (!conversationId) {
+    assistantState.contextItem = null
+    assistantState.pendingContextItem = null
+    contextError.value = ''
+    clearSendFailure()
+    return
+  }
+  contextBusy.value = true
+  contextError.value = ''
+  try {
+    await clearConversationContext(conversationId)
+    if (conversationId !== activeConversationId.value) return
+    assistantState.contextItem = null
+    assistantState.pendingContextItem = null
+    clearSendFailure()
+  } catch (error) {
+    if (conversationId !== activeConversationId.value) return
+    if (error.response?.status === 401) return
+    contextError.value = getAgentErrorMessage(error, '清除商品上下文失败，请稍后重试。')
+  } finally {
+    if (conversationId === activeConversationId.value) contextBusy.value = false
+  }
 }
 
 function handleComposerKeydown(event) {
@@ -383,7 +805,23 @@ function useSuggestion(text) {
 watch(
   () => assistantState.open,
   (isOpen) => {
-    if (isOpen && authState.token) void loadConversationsAndActive()
+    if (!isOpen) {
+      if (sending.value || streaming.value) {
+        invalidateActiveRequest()
+        clearSendFailure()
+      }
+      return
+    }
+    if (authState.token) void loadConversationsAndActive()
+  },
+)
+
+watch(
+  () => assistantState.pendingContextItem,
+  (pending) => {
+    if (!pending || !assistantState.open || !authState.token) return
+    if (loadingConversations.value || loadingMessages.value || creatingConversation.value || deletingConversation.value) return
+    if (activeConversationId.value) void applyPendingContext(workspaceEpoch, activeConversationId.value)
   },
 )
 
@@ -399,7 +837,14 @@ watch(
   },
 )
 
-watch(messages, () => void scrollToBottom(), { deep: true, flush: 'post' })
+watch(
+  messages,
+  () => {
+    if (skipNextAutoScroll) { skipNextAutoScroll = false; return }
+    void scrollToBottom()
+  },
+  { deep: true, flush: 'post' },
+)
 watch(sending, () => void scrollToBottom(), { flush: 'post' })
 
 watch(draft, (value, previous) => {
@@ -413,6 +858,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   workspaceEpoch += 1
+  invalidateActiveRequest()
   stopRetryCooldown()
   assistantState.open = false
   clearAssistantContext()
@@ -457,21 +903,20 @@ onBeforeUnmount(() => {
         >✕</button>
       </header>
 
-      <div v-if="assistantState.contextItem" class="assistant-context" role="status">
+      <div v-if="displayedContextItem" class="assistant-context" role="status">
         <div class="assistant-context-info">
           <span class="assistant-context-label">当前咨询商品</span>
-          <strong class="assistant-context-title">
-            {{ assistantState.contextItem.title || ('#' + assistantState.contextItem.id) }}
-          </strong>
-          <span class="assistant-context-note">只发送商品 ID，公开资料由后端校验后读取</span>
+          <strong class="assistant-context-title">{{ contextTitle }}</strong>
+          <span class="assistant-context-note">{{ contextNote }}</span>
         </div>
         <button
           type="button"
           class="assistant-context-clear"
-          :disabled="sending"
+          :disabled="sending || contextBusy"
           @click="handleClearContext"
-        >清除</button>
+        >{{ contextBusy ? '处理中…' : '清除' }}</button>
       </div>
+      <p v-if="contextError" class="assistant-context-error" role="alert">{{ contextError }}</p>
 
       <div class="assistant-toolbar">
         <el-select
@@ -544,29 +989,42 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div v-if="nextCursor" class="assistant-load-older">
+            <el-button
+              size="small"
+              :loading="loadingOlderMessages"
+              :disabled="loadingMessages || sending"
+              @click="loadOlderMessages"
+            >加载更早消息</el-button>
+          </div>
+
           <div
-            v-for="(message, index) in messages"
-            :key="activeConversationId + ':' + index"
+            v-for="message in messages"
+            :key="message.key"
             :class="['assistant-message', 'assistant-message--' + message.role]"
           >
             <div class="assistant-avatar" aria-hidden="true">{{ message.role === 'assistant' ? 'AI' : '我' }}</div>
             <div class="assistant-bubble">
+              <div v-if="message.streaming" class="assistant-streaming-label" role="status">
+                <span class="assistant-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>{{ message.regenerating ? '重新生成中…' : '生成中…' }}</span>
+              </div>
               <SafeMarkdown v-if="message.role === 'assistant'" :content="message.content" />
               <p v-else class="assistant-user-text">{{ message.content }}</p>
               <AssistantEvidence
-                v-if="message.role === 'assistant'"
+                v-if="message.role === 'assistant' && (!message.streaming || hasVisibleProgress(message))"
                 :tool-trace="message.tool_trace || []"
                 :sources="message.sources || []"
                 :items="message.items || []"
               />
-            </div>
-          </div>
-
-          <div v-if="sending" class="assistant-message assistant-message--assistant" role="status">
-            <div class="assistant-avatar" aria-hidden="true">AI</div>
-            <div class="assistant-bubble assistant-bubble--typing">
-              <span class="assistant-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span>正在查询商品与规则，可能要几十秒，请稍等…</span>
+              <AssistantMessageActions
+                v-if="message.role === 'assistant' && !message.streaming && message.content"
+                :content="message.content"
+                :message-id="message.message_id || ''"
+                :can-regenerate="canRegenerateFor(message)"
+                :disabled="sending || loadingMessages || loadingOlderMessages"
+                @regenerate="handleRegenerate(message)"
+              />
             </div>
           </div>
         </template>
@@ -598,7 +1056,10 @@ onBeforeUnmount(() => {
         />
         <div class="assistant-composer-footer">
           <span>Enter 发送，Shift+Enter 换行</span>
-          <el-button type="primary" :loading="sending" :disabled="!canSend" @click="handleSend">发送</el-button>
+          <div class="assistant-composer-buttons">
+            <el-button v-if="streaming" type="danger" plain @click="stopGeneration">停止生成</el-button>
+            <el-button v-else type="primary" :loading="sending" :disabled="!canSend" @click="handleSend">发送</el-button>
+          </div>
         </div>
       </footer>
     </div>
@@ -1064,4 +1525,32 @@ onBeforeUnmount(() => {
     justify-content: flex-end;
   }
 }
+.assistant-load-older {
+  display: flex;
+  justify-content: center;
+  margin: 0 0 12px;
+}
+
+.assistant-streaming-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: #409eff;
+  font-size: 12px;
+}
+
+.assistant-context-error {
+  margin: 0 0 8px;
+  padding: 0 20px;
+  color: #f56c6c;
+  font-size: 12px;
+}
+
+.assistant-composer-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 </style>

@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS conversations (
 
 CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
     ON conversations(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_contexts (
+    conversation_id TEXT PRIMARY KEY,
+    item_id INTEGER NOT NULL CHECK (item_id > 0),
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -212,6 +218,86 @@ def touch_conversation(
         conn.close()
 
 
+def get_context_item_id(
+    user_id: int,
+    conversation_id: str,
+    *,
+    db_path: str | Path | None = None,
+) -> int | None:
+    """取当前用户某个会话保存的商品 id；没有上下文或不是自己的会话返回 None。"""
+    _check_user_id(user_id)
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT cc.item_id FROM conversation_contexts AS cc "
+            "JOIN conversations AS c ON c.id = cc.conversation_id "
+            "WHERE cc.conversation_id = ? AND c.user_id = ?",
+            (conversation_id, user_id),
+        ).fetchone()
+        return int(row["item_id"]) if row is not None else None
+    finally:
+        conn.close()
+
+
+def set_context_item_id(
+    user_id: int,
+    conversation_id: str,
+    item_id: int,
+    *,
+    db_path: str | Path | None = None,
+) -> bool:
+    """只允许会话所有者保存正商品 id；返回 False 表示会话不存在或不属于该用户。"""
+    _check_user_id(user_id)
+    if type(item_id) is not int or item_id <= 0:
+        raise ValueError("item_id 必须是正整数")
+    now = _utc_now()
+    conn = _connect(db_path)
+    try:
+        with conn:
+            owned = conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            ).fetchone()
+            if owned is None:
+                return False
+            conn.execute(
+                "INSERT INTO conversation_contexts (conversation_id, item_id, updated_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET "
+                "item_id = excluded.item_id, updated_at = excluded.updated_at",
+                (conversation_id, item_id, now),
+            )
+        return True
+    finally:
+        conn.close()
+
+
+def clear_context_item_id(
+    user_id: int,
+    conversation_id: str,
+    *,
+    db_path: str | Path | None = None,
+) -> bool:
+    """清除上下文（已经为空也算成功）；返回 False 表示会话不存在或不属于该用户。"""
+    _check_user_id(user_id)
+    conn = _connect(db_path)
+    try:
+        with conn:
+            owned = conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            ).fetchone()
+            if owned is None:
+                return False
+            conn.execute(
+                "DELETE FROM conversation_contexts WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+        return True
+    finally:
+        conn.close()
+
+
 def delete_conversation(
     user_id: int,
     conversation_id: str,
@@ -222,6 +308,11 @@ def delete_conversation(
     conn = _connect(db_path)
     try:
         with conn:
+            conn.execute(
+                "DELETE FROM conversation_contexts WHERE conversation_id = ? "
+                "AND EXISTS (SELECT 1 FROM conversations WHERE id = ? AND user_id = ?)",
+                (conversation_id, conversation_id, user_id),
+            )
             cursor = conn.execute(
                 "DELETE FROM conversations WHERE id = ? AND user_id = ?",
                 (conversation_id, user_id),

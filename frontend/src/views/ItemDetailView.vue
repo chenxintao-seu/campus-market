@@ -1,12 +1,12 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import http from '../api/http'
 import { getBackendErrorMessage } from '../utils/error'
 import { formatPrice, itemStatusMeta } from '../utils/item'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { authState } from '../stores/auth'
-import { clearAssistantContext, openAssistantWithItem } from '../stores/assistant'
+import { openAssistantWithItem } from '../stores/assistant'
 
 const route = useRoute()
 const router = useRouter()
@@ -106,16 +106,11 @@ async function loadDetailWithOptions(id, { clear = true } = {}) {
 
 watch(
   () => route.params.id,
-  (id, oldId) => {
-    if (oldId !== undefined && id !== oldId) clearAssistantContext()
+  (id) => {
     loadDetail(id)
   },
   { immediate: true },
 )
-
-onBeforeUnmount(() => {
-  clearAssistantContext()
-})
 
 function backToList() {
   router.push({ name: 'items' })

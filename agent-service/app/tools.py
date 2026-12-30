@@ -44,6 +44,11 @@ def _item_card(it: dict) -> dict:
     }
 
 
+def public_item_card(it: dict) -> dict:
+    """对外返回最小公开商品卡片；只挑白名单字段，不携带卖家联系方式等数据。"""
+    return _item_card(it)
+
+
 def _get_json(url: str, params: dict | None = None) -> dict:
     """GET 并解析 JSON；连接失败/超时/非 JSON 时抛出可读 RuntimeError。"""
     try:

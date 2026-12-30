@@ -113,6 +113,22 @@ def payload_fingerprint(*, conversation_id: str, message: str, item_id: int | No
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def regenerate_fingerprint(*, conversation_id: str, message_id: str, item_id: int | None) -> str:
+    """重新生成的业务载荷指纹；操作类型参与，避免与普通聊天的同一 request_id 混用。"""
+    canonical = json.dumps(
+        {
+            "kind": "regenerate",
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+            "item_id": item_id,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _get_client_and_scripts():
     global _client, _claim_script, _complete_script, _release_script
     if _client is None or _claim_script is None:

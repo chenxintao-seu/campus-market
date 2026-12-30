@@ -1,12 +1,13 @@
 """创建带 SQLite 持久化 checkpointer 的工具调用 Agent。"""
 import json
 import threading
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import wrap_model_call
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from . import config
 from .llm import get_chat_model
@@ -32,6 +33,9 @@ SYSTEM_PROMPT = (
 _agent = None
 _checkpointer: SqliteSaver | None = None
 _resources: ExitStack | None = None
+_async_agent = None
+_async_checkpointer: AsyncSqliteSaver | None = None
+_async_resources: AsyncExitStack | None = None
 # 本地 SqliteSaver 是同步轻量实现；进程内串行执行聊天，避免同一 thread 并发写状态。
 chat_lock = threading.Lock()
 
@@ -59,9 +63,8 @@ def trim_messages_for_model(messages: list, max_messages: int | None = None) -> 
     return messages[start:]
 
 
-@wrap_model_call
-def trim_context(request, handler):
-    """只改本次模型请求：裁剪 messages，并按需临时加入页面商品上下文。"""
+def _model_request_updates(request) -> dict:
+    """只改本次模型请求：裁剪 messages，并按需临时加入当前商品上下文。"""
     updates = {"messages": trim_messages_for_model(request.messages)}
     context = getattr(request.runtime, "context", None)
     page_context = context.get("page_context") if isinstance(context, dict) else None
@@ -73,7 +76,19 @@ def trim_context(request, handler):
             + "\n\n【当前页面商品上下文（只对本次回答生效）】\n"
             + page_context
         ))
-    return handler(request.override(**updates))
+    return updates
+
+
+@wrap_model_call
+def trim_context(request, handler):
+    """同步图入口：只改本次模型请求，不写回 checkpoint。"""
+    return handler(request.override(**_model_request_updates(request)))
+
+
+@wrap_model_call
+async def async_trim_context(request, handler):
+    """异步图（astream）入口：与 trim_context 相同的裁剪/商品上下文语义。"""
+    return await handler(request.override(**_model_request_updates(request)))
 
 
 def start_agent() -> None:
@@ -107,6 +122,49 @@ def get_agent():
     return _agent
 
 
+async def start_async_agent() -> None:
+    """为 astream 创建使用官方 AsyncSqliteSaver 的图；同一 SQLite、同一把 chat_lock。"""
+    global _async_agent, _async_checkpointer, _async_resources
+    if _async_agent is not None:
+        return
+    config.AGENT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    resources = AsyncExitStack()
+    try:
+        checkpointer = await resources.enter_async_context(
+            AsyncSqliteSaver.from_conn_string(str(config.AGENT_DB_PATH))
+        )
+        graph = create_agent(
+            model=get_chat_model(),
+            tools=[search_items, get_item_detail, search_knowledge],
+            system_prompt=SYSTEM_PROMPT,
+            checkpointer=checkpointer,
+            middleware=[async_trim_context],
+        )
+    except BaseException:
+        await resources.aclose()
+        raise
+    _async_checkpointer = checkpointer
+    _async_agent = graph
+    _async_resources = resources
+
+
+async def get_async_agent():
+    if _async_agent is None:
+        await start_async_agent()
+    return _async_agent
+
+
+async def close_async_agent() -> None:
+    """关闭异步 saver 连接；下次流式请求会按当前 DB 配置重建图。"""
+    global _async_agent, _async_checkpointer, _async_resources
+    resources = _async_resources
+    _async_agent = None
+    _async_checkpointer = None
+    _async_resources = None
+    if resources is not None:
+        await resources.aclose()
+
+
 def get_checkpointer() -> SqliteSaver:
     start_agent()
     assert _checkpointer is not None
@@ -129,8 +187,24 @@ def close_agent() -> None:
         resources.close()
 
 
-def get_visible_history(thread_id: str, include_evidence: bool = False) -> list[dict]:
-    """从 checkpointer 取可展示的 user/assistant；默认返回与旧版完全相同的形状。"""
+def _visible_message_id(message, visible_index: int) -> str:
+    """可见消息的稳定 id：优先用 checkpoint 中持久化的 LangChain message.id。"""
+    raw_id = getattr(message, "id", None)
+    if isinstance(raw_id, str) and raw_id:
+        return raw_id
+    # 极旧/手工构造的消息没有 id 时，序号在追加式历史里仍然稳定。
+    return f"legacy-{visible_index}"
+
+
+def get_visible_history(
+    thread_id: str,
+    include_evidence: bool = False,
+    include_message_id: bool = False,
+) -> list[dict]:
+    """从 checkpointer 取可展示的 user/assistant；默认返回与旧版完全相同的形状。
+
+    include_message_id 只给新分页路径使用；旧调用方不传时每个字典的键完全不变。
+    """
     state = get_agent().get_state({"configurable": {"thread_id": thread_id}})
     raw_messages = (state.values or {}).get("messages", [])
     if not include_evidence:
@@ -144,7 +218,10 @@ def get_visible_history(thread_id: str, include_evidence: bool = False) -> list[
                 continue
             content = message.content if isinstance(message.content, str) else str(message.content)
             if content:
-                history.append({"role": role, "content": content})
+                entry = {"role": role, "content": content}
+                if include_message_id:
+                    entry["message_id"] = _visible_message_id(message, len(history))
+                history.append(entry)
         return history
 
     history = []
@@ -154,18 +231,24 @@ def get_visible_history(thread_id: str, include_evidence: bool = False) -> list[
             turn_messages = [message]
             content = message.content if isinstance(message.content, str) else str(message.content)
             if content:
-                history.append({"role": "user", "content": content})
+                entry = {"role": "user", "content": content}
+                if include_message_id:
+                    entry["message_id"] = _visible_message_id(message, len(history))
+                history.append(entry)
         elif isinstance(message, AIMessage) and not getattr(message, "tool_calls", None):
             content = message.content if isinstance(message.content, str) else str(message.content)
             if content:
                 evidence = extract_turn_evidence([*turn_messages, message])
-                history.append({
+                entry = {
                     "role": "assistant",
                     "content": content,
                     "tool_trace": evidence["tool_trace"],
                     "sources": evidence["sources"],
                     "items": evidence["items"],
-                })
+                }
+                if include_message_id:
+                    entry["message_id"] = _visible_message_id(message, len(history))
+                history.append(entry)
             turn_messages = []
         elif isinstance(message, (AIMessage, ToolMessage)):
             turn_messages.append(message)
@@ -322,3 +405,98 @@ def extract_turn_evidence(messages: list) -> dict:
     answer, trace = extract_answer_and_trace(messages)
     sources, items = _collect_evidence(messages)
     return {"answer": answer, "tool_trace": trace, "sources": sources, "items": items}
+
+
+class RegenerationTargetError(Exception):
+    """重新生成的目标不是当前最后一条可见 assistant。"""
+
+
+def _visible_rows(raw_messages: list) -> list[tuple[int, object, str]]:
+    rows: list[tuple[int, object, str]] = []
+    for index, message in enumerate(raw_messages):
+        if isinstance(message, HumanMessage):
+            role = "user"
+        elif isinstance(message, AIMessage) and not getattr(message, "tool_calls", None):
+            role = "assistant"
+        else:
+            continue
+        content = message.content if isinstance(message.content, str) else str(message.content)
+        if content:
+            rows.append((index, message, role))
+    return rows
+
+
+def _snapshot_matches_prefix(snapshot, raw_messages: list) -> bool:
+    snapshot_values = getattr(snapshot, "values", None) or {}
+    snapshot_messages = snapshot_values.get("messages", [])
+    return len(snapshot_messages) == len(raw_messages) and all(
+        getattr(left, "id", None) == getattr(right, "id", None)
+        for left, right in zip(snapshot_messages, raw_messages, strict=True)
+    )
+
+
+def _regeneration_prefix(raw_messages: list, assistant_message_id: str) -> list:
+    """校验目标是最后一条可见 assistant，并返回其原 user 为止的原始消息前缀。"""
+    rows = _visible_rows(raw_messages)
+    if len(rows) < 2 or rows[-1][2] != "assistant" or rows[-1][1].id != assistant_message_id:
+        raise RegenerationTargetError("只能重新生成当前最后一条助手回答")
+    if rows[-2][2] != "user":
+        raise RegenerationTargetError("找不到这条回答对应的原问题")
+    return raw_messages[: rows[-2][0] + 1]
+
+
+def find_regeneration_snapshot(thread_id: str, assistant_message_id: str):
+    """同步图版本：找最新可见 assistant 对应的“原 user 已写入、待调模型”检查点。"""
+    graph = get_agent()
+    thread_config = {"configurable": {"thread_id": thread_id}}
+    current = graph.get_state(thread_config)
+    raw_messages = (current.values or {}).get("messages", [])
+    prefix = _regeneration_prefix(raw_messages, assistant_message_id)
+
+    # 先沿当前活动分支的 parent 链找，避免误用旧分支的同前缀快照。
+    snapshot = current
+    visited = set()
+    while snapshot is not None:
+        marker = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
+        if marker in visited:
+            break
+        visited.add(marker)
+        if snapshot.next and _snapshot_matches_prefix(snapshot, prefix):
+            return snapshot, current
+        parent_config = getattr(snapshot, "parent_config", None)
+        if not parent_config:
+            break
+        snapshot = graph.get_state(parent_config)
+
+    # 防御性回退：某些自定义 saver 不提供 parent_config，但历史里仍有同一前缀快照。
+    for candidate in graph.get_state_history(thread_config):
+        if candidate.next and _snapshot_matches_prefix(candidate, prefix):
+            return candidate, current
+    raise RegenerationTargetError("找不到这条回答可以重新生成的检查点")
+
+
+async def afind_regeneration_snapshot(thread_id: str, assistant_message_id: str, *, graph):
+    """异步 checkpointer 版本；语义与 find_regeneration_snapshot 相同。"""
+    thread_config = {"configurable": {"thread_id": thread_id}}
+    current = await graph.aget_state(thread_config)
+    raw_messages = (current.values or {}).get("messages", [])
+    prefix = _regeneration_prefix(raw_messages, assistant_message_id)
+
+    snapshot = current
+    visited = set()
+    while snapshot is not None:
+        marker = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
+        if marker in visited:
+            break
+        visited.add(marker)
+        if snapshot.next and _snapshot_matches_prefix(snapshot, prefix):
+            return snapshot, current
+        parent_config = getattr(snapshot, "parent_config", None)
+        if not parent_config:
+            break
+        snapshot = await graph.aget_state(parent_config)
+
+    async for candidate in graph.aget_state_history(thread_config):
+        if candidate.next and _snapshot_matches_prefix(candidate, prefix):
+            return candidate, current
+    raise RegenerationTargetError("找不到这条回答可以重新生成的检查点")

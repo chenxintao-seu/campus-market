@@ -119,6 +119,9 @@ export function classifyAgentError(error, fallback) {
   if (code === 'IDEMPOTENCY_UNAVAILABLE') {
     return result('idempotency_unavailable', detail || '幂等保护服务暂不可用，请稍后重试。', true, { code })
   }
+  if (code === 'REGENERATE_NOT_LATEST') {
+    return result('regenerate_not_latest', detail || '只能重新生成当前最后一条助手回答。', false, { code })
+  }
 
   if (status === 404) {
     if (detail.includes('商品')) {
