@@ -6,6 +6,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import agent as agent_module
+from . import rate_limit
 from . import session_api, session_store
 from . import tools as tools_module
 from .auth import AuthenticatedUser, get_current_user
@@ -20,6 +21,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         agent_module.close_agent()
+        rate_limit.close_client()
 
 
 app = FastAPI(title="CampusTrade Agent Service", version="0.1.0", lifespan=lifespan)
@@ -75,6 +77,8 @@ def chat(
     req: ChatRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
+    # JWT 验签成功之后、任何会话/商品/模型处理之前：只按验签后的 user_id 计数。
+    rate_limit.enforce_chat_rate_limit(current_user.user_id)
     msg = req.message.strip()
     if session_store.get_conversation(current_user.user_id, req.conversation_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")

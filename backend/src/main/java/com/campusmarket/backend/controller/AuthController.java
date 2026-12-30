@@ -4,6 +4,7 @@ import com.campusmarket.backend.common.Result;
 import com.campusmarket.backend.dto.RegisterRequest;
 import com.campusmarket.backend.dto.RegisterResponse;
 import com.campusmarket.backend.service.UserService;
+import com.campusmarket.backend.service.LoginRateLimitService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -20,9 +21,11 @@ import com.campusmarket.backend.dto.LoginResponse;
 public class AuthController {
 
     private final UserService userService;
+    private final LoginRateLimitService loginRateLimitService;
 
-    public AuthController(UserService userService) {
+    public AuthController(UserService userService, LoginRateLimitService loginRateLimitService) {
         this.userService = userService;
+        this.loginRateLimitService = loginRateLimitService;
     }
 
     @PostMapping("/register")
@@ -35,6 +38,7 @@ public class AuthController {
     //@PostMapping("/login")配合类上的 @RequestMapping("/api/auth")，就是POST /api/auth/login
     @PostMapping("/login")
     public Result<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+        loginRateLimitService.checkAndIncrement(request.getUsername());
         return Result.success("登录成功", userService.login(request));
     }
 }

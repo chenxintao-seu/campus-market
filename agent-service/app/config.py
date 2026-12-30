@@ -4,6 +4,7 @@
 """
 import base64
 import binascii
+import math
 import os
 from pathlib import Path
 
@@ -77,3 +78,45 @@ def _positive_int_env(name: str, default: int) -> int:
 
 
 CONTEXT_MAX_MESSAGES = _positive_int_env("CONTEXT_MAX_MESSAGES", 12)
+
+
+def _required_int_env(name: str, minimum: int, maximum: int | None = None) -> int:
+    raw = _require(name)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"环境变量 {name} 必须是整数") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        if maximum is not None:
+            raise ConfigError(f"环境变量 {name} 必须在 {minimum}-{maximum} 之间")
+        raise ConfigError(f"环境变量 {name} 不能小于 {minimum}")
+    return value
+
+
+def _required_positive_float_env(name: str) -> float:
+    raw = _require(name)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"环境变量 {name} 必须是正数（秒）") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"环境变量 {name} 必须是正数（秒）")
+    return value
+
+
+def _failure_mode_env(name: str) -> str:
+    value = _require(name).strip().lower().replace("-", "_")
+    if value not in {"fail_open", "fail_closed"}:
+        raise ConfigError(f"环境变量 {name} 只能是 fail_open 或 fail_closed")
+    return value
+
+
+# ===== Day 12：agent chat 限流的本地 Redis 客户端配置（阈值也来自 .env）=====
+REDIS_HOST = _require("REDIS_HOST")
+REDIS_PORT = _required_int_env("REDIS_PORT", 1, 65535)
+REDIS_DB = _required_int_env("REDIS_DB", 0)
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")  # 本机无密码可为空；不要打印或提交真实值
+REDIS_SOCKET_TIMEOUT_SECONDS = _required_positive_float_env("REDIS_SOCKET_TIMEOUT_SECONDS")
+CHAT_RATE_LIMIT_MAX_REQUESTS = _required_int_env("AGENT_CHAT_RATE_LIMIT_MAX_REQUESTS", 1)
+CHAT_RATE_LIMIT_WINDOW_SECONDS = _required_int_env("AGENT_CHAT_RATE_LIMIT_WINDOW_SECONDS", 1)
+CHAT_RATE_LIMIT_FAILURE_MODE = _failure_mode_env("AGENT_CHAT_RATE_LIMIT_FAILURE_MODE")

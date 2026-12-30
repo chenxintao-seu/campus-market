@@ -25,3 +25,6 @@ langgraph-checkpoint-sqlite==3.2.0
 # 本地 RAG：Chroma 持久化向量库 + FastEmbed（ONNX）中文 embedding
 chromadb==1.5.9
 fastembed==0.10.0
+
+# Day 12: Redis 客户端（只用于 agent chat 按 JWT 用户 id 的固定窗口限流）
+redis==8.2.1

@@ -835,3 +835,132 @@ $env:PYTHONUTF8 = '1'
 | 401 后页面白屏 | 不必手工处理：http 拦截器清登录态并跳登录页，登录页显示“登录已失效，请重新登录”，登录后回 redirect。 |
 | 打开调试发现全是 401 | 除 `GET /health` 外所有 Agent 接口都要 `Authorization: Bearer <JWT>`；前端会由 axios 请求拦截器自动加，不要自己拼 token。 |
 | 管理员/他人数据 | 前端隐藏按钮不是权限；所有会话、历史、chat 的身份只看验签后的 JWT；别人的 conversation_id 统一 404。 |
+
+## 18. Redis 本地环境（第 1 步：仅基础连通）
+
+> 2026-12-30 完成。此节记录第 1 步的时点状态：当时仅完成本地 Redis 容器和 Spring Boot 最小连接自检；还未接入商品缓存、限流、登录会话或 Agent checkpoint。后续业务接入见第 19 节。
+
+### 18.1 本机运行方式
+
+- Windows 11 家庭版，Docker Desktop 4.103.0（per-user 安装），**Engine 后端使用 WSL2**。
+- WSL 3.0.5.0、Linux 内核 6.18.58.1-1、默认版本 2；Docker Desktop 的 `docker-desktop` 发行版由 Docker 自己管理。
+- Redis 镜像：`redis:8.0-alpine`，实际 Redis 8.0.6，镜像 digest：`sha256:5f61955be8ab2ccee9372b84ae4d4da2e2b156f87281e3f218544055e7ee04d4`。
+- 容器：`campus-redis`；端口只绑定 `127.0.0.1:6379`；没有设置 Redis 密码，因此**仅限本机开发**，不要把端口发布改成 `0.0.0.0` 或对公网开放。
+- 数据：命名卷 `campus-redis-data` 挂到容器里的 `/data`（Redis 的 `dir` 返回 `/data`）；`appendonly no`，默认 RDB 快照持久化。数据会随 Docker Desktop 的 WSL2 数据存储保留；删除容器或卷前先确认。
+- 重启策略：`unless-stopped`；但 Docker Desktop 的“登录 Windows 时启动”目前没勾选，所以 Windows 重启后需要**手动打开 Docker Desktop**，等 Engine running 后容器会自动恢复。
+- Docker Desktop 在 Docker VMM 与 WSL2 后端下使用不同的镜像/容器存储。本次最终采用 WSL2；切换后端后要重新拉取镜像和创建容器。
+
+### 18.2 本地启动与验证
+
+先由你自己打开 Docker Desktop，等左下角显示 **Engine running**，然后在 PowerShell 中执行。首次创建（或换后端重建）时：
+
+```powershell
+docker pull redis:8.0-alpine
+docker run -d --pull=never --name campus-redis --restart unless-stopped -p 127.0.0.1:6379:6379 -v campus-redis-data:/data redis:8.0-alpine
+```
+
+日常验证（镜像和容器已存在时不用再 `pull`/`run`）：
+
+```powershell
+docker ps --filter "name=^/campus-redis$"
+docker exec campus-redis redis-cli PING
+docker exec campus-redis redis-cli CONFIG GET dir
+docker volume inspect campus-redis-data
+```
+
+本机 2026-12-30 实测：容器 `Up`，端口 `127.0.0.1:6379->6379/tcp`，`PING` 返回 `PONG`，`CONFIG GET dir` 返回 `/data`，Windows 的 `127.0.0.1:6379` TCP 连接成功。
+
+- 暂停/继续：`docker stop campus-redis` / `docker start campus-redis`；不会删除容器或命名卷。
+- 查看日志：`docker logs --tail 100 campus-redis`。不要在未获确认时执行 `docker volume rm campus-redis-data`、`docker rm -v` 或卷清理命令。
+- WSL2 前提：Windows 虚拟化功能、`hypervisorlaunchtype` 和 WSL 组件都要就绪；如果出现 `Virtual Machine Platform not enabled`，先查 `Get-Service vmcompute,hns`、`wsl --status` 和 `C:\Windows\WinSxS\pending.xml` 是否清理，而不是反复重启 Docker。Docker Desktop 4.103.0 的 Docker VMM 后端曾在本机卡在容器 `created`，官方反馈见 <https://github.com/docker/desktop-feedback/issues/907>；本项目最终改用 WSL2。
+
+### 18.3 后端最小接入与测试
+
+- `backend/pom.xml` 新增 `org.springframework.boot:spring-boot-starter-data-redis`，由 Spring Boot 3.5.16 父工程管理版本；实际解析到 Spring Data Redis 3.5.13、Lettuce 6.6.0.RELEASE。
+- Redis 连接项 `spring.data.redis.host`、`port`、`database`、`timeout`、`connect-timeout` 只写在被 Git 忽略的 `backend/src/main/resources/application-local.properties`（第 1 步曾写在受跟踪的 `application.properties`，Day 12 已迁出）。本地无密码；`application.properties` 只保留非敏感 TTL、阈值等业务配置，不要把本地默认当成公网部署配置。
+- 新增 `backend/src/test/java/com/campusmarket/backend/RedisConnectivityIntegrationTest.java`：用 Spring Boot 自动配置的 `StringRedisTemplate` 做两件事——`PING` 必须返回 `PONG`；把一个随机测试 Key（前缀 `campus:test:redis-connectivity:`，30 秒 TTL）写入、读回、删除并在 `finally` 清理。测试不使用 `FLUSHDB`/`FLUSHALL`，不碰业务 Key。
+- 没有新增手写 `RedisConfig`；基础连通阶段只用 Boot 自动配置的字符串客户端。Day 12 的业务 Key、TTL、回退与限流策略见第 19 节。
+
+在 `D:\projects\campus-market\backend` 下运行（MySQL80 需 Running；本机验收时使用离线模式 `-o`，正常联网可用不带 `-o` 的命令）：
+
+```powershell
+.\mvnw.cmd -o -Dtest=RedisConnectivityIntegrationTest test
+.\mvnw.cmd -o test
+.\mvnw.cmd -o -DskipTests package
+```
+
+**2026-12-30（第 1 步时点）验收结果：** 目标测试 `Tests run: 2, Failures: 0, Errors: 0, Skipped: 0`、exit 0；全量 `Tests run: 48, Failures: 0, Errors: 0, Skipped: 0`、`BUILD SUCCESS`、exit 0（原 46 个 + 新增 2 个）；离线 `-DskipTests package` exit 0；测试后扫描 `campus:test:*` 无残留。
+
+### 18.4 当前离线边界
+
+- 本轮只做基础连通，**没有商品缓存/命中率、限流、会话存储等业务实现**；前端、agent-service、MySQL 业务表和 SQL 脚本均未改。
+- Redis 只供本机；暂无密码、TLS、监控、备份或自动启动 Docker Desktop 的配置。若要用于重要数据或对外服务，须另行设计持久化、安全、监控与回滚后再做。
+- 运行后端相关测试和打包会使用本机 `application-local.properties` 中的数据库配置；不要打印、提交或粘贴其中的值。
+
+## 19. Day 12：Redis 正式业务接入（分类缓存、登录限流、chat 限流）
+
+> 2026-12-30。只把已就绪的 Redis 用于两个场景：A 分类缓存；B 登录与 chat 限流。
+> 没有把会话/ LangGraph checkpoint/聊天历史搬进 Redis，没有改 MySQL 业务表，没有改 /api/agent/chat 正常的请求/响应形状，没有做幂等键、流式或新写接口；前端源码未改。
+
+### 19.1 分类缓存（GET /api/categories）
+
+- `CategoryService.listEnabled()` 改为调用 `CategoryCacheService.getOrLoad(...)`，走 cache-aside：先读 Redis，命中直接返回；miss、脏 JSON 或 JSON `null` 才查 MySQL，把 `List<CategoryResponse>` 序列化后写回 Redis。
+- Key：`campus:cache:categories:enabled:v1`；TTL 配置 `campus.cache.categories.ttl=5m`，不续期。写入用带 TTL 的字符串 SET；当前没有分类写接口，所以只靠 TTL（最多约 5 分钟旧数据），不做主动失效、空值缓存或单飞锁。
+- 日志可区分：`category-cache MISS ... source=mysql` → `category-cache FILL ... ttlSeconds=300` → `category-cache HIT ...`。Redis 异常只 WARN `category-cache UNAVAILABLE ... action=fallback-mysql error=<类名>`，仍查 MySQL 并返回原 JSON；回填写失败记 `FILL_FAILED`，不影响本次结果。MySQL 自身异常不被吞掉。
+- Redis 不可用时接口仍为 HTTP 200、code 0 和原来的 data 形状（集成测试用独立的无监听端口验证）。
+
+### 19.2 登录限流（POST /api/auth/login）
+
+- 已确认方案：**按用户名**、**5 次/60 秒**、Redis 故障 **fail-open**。限流在 `@Valid` 校验之后、`userService.login` 之前；成功和失败登录都计数，放满 5 次后第 6 次起返回 429，不会走到密码校验。
+- 用户名先 `strip → NFKC → lower`，再 SHA-256；Key 为 `campus:ratelimit:login:username:<64 位十六进制>`，不保存原始用户名。大小写/首尾空白变体共用一个计数；不同用户互不影响。TTL 等于窗口 60 秒。
+- 固定窗口由 Lua 原子完成：`INCR` → 首次 `EXPIRE` → `TTL`；若读到无 TTL 则补设，返回 `{count, ttl}`。`count <= max-requests` 放行，否则：
+  - HTTP 429，`Retry-After` 为剩余 TTL 的整数秒（最少 1）；
+  - 沿用 `Result`：`{"code":42901,"message":"登录尝试过于频繁，请稍后重试","data":null}`。
+- Redis 异常（`DataAccessException`）：WARN `login-ratelimit UNAVAILABLE action=fail-open error=<类名>` 后继续原登录流程。故障期间暴力尝试保护会暂时失效，这是已确认的取舍；**没有**私自改成 fail-closed。
+- 配置：`campus.rate-limit.login.max-requests=5`、`campus.rate-limit.login.window=1m`。
+
+### 19.3 chat 限流（POST /api/agent/chat）
+
+- `main.chat` 在 `Depends(get_current_user)` 验签成功之后立即调用 `rate_limit.enforce_chat_rate_limit(current_user.user_id)`，在消息处理、会话归属查询、商品上下文、模型/工具之前。身份只来自 JWT 的 `sub`；请求体伪造的 `userId`/`user_id` 被忽略（实测 A 用户被限流时伪造的 B 用户没有 Key）。
+- Key：`campus:ratelimit:agent:chat:user:<user_id>`，Lua 固定窗口与后端同一套 `INCR + EXPIRE + TTL` 语义（独立实现，没共享进程）。TTL 60 秒；超限返回 HTTP 429 和 `{"detail":"请求过于频繁，请稍后重试"}`，带 `Retry-After` 整数秒；**不会调用模型/工具**。
+- 已确认方案：Redis 故障 **fail-closed**。捕获 `redis.RedisError` 或响应格式错误后，WARN `chat-ratelimit UNAVAILABLE action=fail-closed error=<类名>`，返回 HTTP 503、`{"detail":"限流服务暂不可用，请稍后重试"}`，不进入模型。代码里保留了配置 `fail_open` 分支，但本机 `.env` 的默认/已确认值是 `fail_closed`。
+- .env 配置（只在本地，不含真实密码入库）：`REDIS_HOST`、`REDIS_PORT`、`REDIS_DB`、`REDIS_PASSWORD`、`REDIS_SOCKET_TIMEOUT_SECONDS`、`AGENT_CHAT_RATE_LIMIT_MAX_REQUESTS=20`、`AGENT_CHAT_RATE_LIMIT_WINDOW_SECONDS=60`、`AGENT_CHAT_RATE_LIMIT_FAILURE_MODE=fail_closed`。`.env.example` 只放占位符/默认值。
+- 依赖新增 `redis==8.2.1`（redis-py，纯 Python wheel，只装进 `.venv`）。本机 pyPI 清华索引当时对 Python 客户端返回 403，用 `--index-url https://pypi.org/simple --only-binary=:all:` 安装；`pip check` 输出 `No broken requirements found.`。
+
+### 19.4 Key/TTL 与配置一览
+
+| 用途 | Key | TTL |
+|---|---|---|
+| 分类缓存 | `campus:cache:categories:enabled:v1` | `5m`（`campus.cache.categories.ttl`） |
+| 登录限流 | `campus:ratelimit:login:username:<sha256(normalized)>` | `60s`（`campus.rate-limit.login.window`） |
+| chat 限流 | `campus:ratelimit:agent:chat:user:<user_id>` | `60s`（`AGENT_CHAT_RATE_LIMIT_WINDOW_SECONDS`） |
+
+- 全部以 `campus:` 开头，全部有正 TTL；限流 Lua 保证首次计数和 TTL 在同一原子操作内。登录阈值 5、窗口 1m；chat 阈值 20、窗口 60s。Redis 连接项只在本机被 Git 忽略的 `backend/src/main/resources/application-local.properties` 和 `agent-service/.env`；`application.properties` 只保留 TTL/阈值等非敏感配置，`.env.example` 只留占位符。
+- Redis 只用于上面三种 Key；会话元数据仍在 SQLite，LangGraph checkpoint 仍在 SQLite；聊天历史、商品/订单/用户表没有动。
+
+### 19.5 新增/修改文件
+
+- 后端新增：`config/CategoryCacheProperties.java`、`config/LoginRateLimitProperties.java`、`service/CategoryCacheService.java`、`service/RedisFixedWindowRateLimiter.java`、`service/LoginRateLimitService.java`、`common/exception/RateLimitExceededException.java`。
+- 后端测试新增：`CategoryCacheIntegrationTest`、`CategoryCacheTtlIntegrationTest`、`CategoryCacheRedisOutageIntegrationTest`、`LoginRateLimitIntegrationTest`、`LoginRateLimitExpiryIntegrationTest`、`LoginRateLimitRedisOutageIntegrationTest`；`RedisConnectivityIntegrationTest` 的测试 Key 前缀改为 `campus:test:redis-connectivity:`。
+- 后端修改：`CategoryService.java`、`AuthController.java`、`ErrorCode.java`、`GlobalExceptionHandler.java`、`application.properties`。
+- agent-service 新增：`app/rate_limit.py`、`check_d12_rate_limit.py`；修改 `app/config.py`、`app/main.py`、`.env.example`、`requirements.txt`（`redis==8.2.1`）。本地 `.env` 与本地 `application-local.properties` 都不进 Git。
+
+### 19.6 最终验收（2026-12-30，真实命令）
+
+- 后端：`.\mvnw.cmd -o test` → exit 0，`Tests run: 60, Failures: 0, Errors: 0, Skipped: 0`、`BUILD SUCCESS`（原 48 + 缓存 7 + 登录 5）。`.\mvnw.cmd -o -DskipTests package` → exit 0，`BUILD SUCCESS`。
+- 前端：`npm.cmd run build` → exit 0，1693 个模块，`built in 640ms`；只有原有大于 500 kB chunk 的提示。前端源码未改，没有重做浏览器 UI E2E。
+- D12 新确定性自检：`.\.venv\Scripts\python.exe check_d12_rate_limit.py` → exit 0，**19 项 PASS**（阈值临时 3 次/3 秒；假模型/假图不联网）。覆盖 429、`Retry-After=3`、伪造 userId 无效、B 用户独立、TTL 到期恢复、Redis 空端口时 503 且假图调用次数不增加。
+- D11 契约：`check_d11_contract.py` → exit 0，**42 项 PASS**。旧离线：`check_auth.py` 28、`check_sessions.py` 26、`check_sessions_api.py` 32、`check_chat_memory.py` 33、`check_history_trim.py` 25 项 PASS；`check_knowledge.py`、`check_knowledge_index.py`、`check_knowledge_tool.py`、`check_knowledge_agent.py`（19 项）、`check_knowledge_concurrency.py` 均 exit 0。以上均为本轮改完后的实际重跑结果；没有重跑需要真实模型的长套件（未改模型/提示词/知识内容，不冒充实测）。
+- 真实 HTTP（启动后端 8080、agent-service 8000；不打印 token）：
+  - `GET /api/categories` 第一次 200、code 0、4 个分类；第二次 200 且 JSON 完全相同。后端日志按序为 `category-cache MISS ... source=mysql`、`FILL ... ttlSeconds=300`、`HIT ...`；第一次请求后 Redis TTL=300，读取时=292。
+  - 登录使用不存在的随机用户名（不写业务表）：前 5 次 401，第 6 次 **429**，`Retry-After: 60`，code 42901，`message=登录尝试过于频繁，请稍后重试`。
+  - chat 使用合成 JWT（`user_id=909090909`）和不存在的会话 id，不调用真实模型：前 20 次通过限流后返回 404，第 21 次 **429**，`Retry-After: 60`，`detail=请求过于频繁，请稍后重试`；Key TTL=60，伪造的 `userId=424242` 没有 Key。之后清理了 2 个限流 Key 和 1 个分类缓存 Key，`campus:*` 剩 0，`PING→PONG`。
+  - Redis 故障见上面的独立集成测试/自检：分类仍 200 回退 MySQL；登录仍 200（fail-open）；chat 503 且不进入模型（fail-closed）。未用停止容器来制造故障，测试改用独立上下文的无监听端口。
+- `pip check` 为 `No broken requirements found.`；最终端口检查 8080/8000 已停止，仅 Redis 6379 监听；验收用账号、会话和 MySQL 业务数据没有新增（只用了不存在的用户名/合成 JWT/不存在会话，Redis 测试 Key 已清理）。
+
+### 19.7 边界与未解决事项
+
+- 限流是**固定窗口**，不是滑动窗口；窗口边界允许短时跨段突发，未做令牌桶。仅在登录和 chat 两个入口限流，其他接口未加。
+- 登录 fail-open、chat fail-closed 是已确认的取舍：Redis 故障时前者暂时失去暴力保护，后者让 chat 明确 503；没有本地内存兜底。
+- 分类缓存只靠 TTL 过期，无主动失效入口；并发 miss 可能同时查 MySQL（未做单飞锁）。Redis 数据清空会自然重建，不影响 MySQL。
+- 没有新增前端 UI/交互，也没有做真实模型端到端、D9/D10 长模型套件、RAG 在线验收；本轮的确定性契约、旧离线自检和构建均已通过。

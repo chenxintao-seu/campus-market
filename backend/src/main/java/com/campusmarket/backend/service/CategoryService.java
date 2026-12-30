@@ -12,12 +12,18 @@ import java.util.List;
 public class CategoryService {
 
     private final CategoryMapper categoryMapper;
+    private final CategoryCacheService categoryCacheService;
 
-    public CategoryService(CategoryMapper categoryMapper) {
+    public CategoryService(CategoryMapper categoryMapper, CategoryCacheService categoryCacheService) {
         this.categoryMapper = categoryMapper;
+        this.categoryCacheService = categoryCacheService;
     }
 
     public List<CategoryResponse> listEnabled() {
+        return categoryCacheService.getOrLoad(this::loadEnabledFromDatabase);
+    }
+
+    private List<CategoryResponse> loadEnabledFromDatabase() {
         List<Category> categories = categoryMapper.selectList(
                 new LambdaQueryWrapper<Category>()
                         .eq(Category::getStatus, 1)

@@ -5,6 +5,7 @@ import com.campusmarket.backend.common.Result;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
@@ -46,6 +47,14 @@ public class GlobalExceptionHandler {
         ErrorCode errorCode = ex.getErrorCode();
         return ResponseEntity.status(errorCode.getHttpStatus())
                 .body(Result.failure(errorCode, ex.getMessage()));
+    }
+
+    // 429 是客户端可重试的限流结果；Retry-After 用秒数告诉客户端至少等多久。
+    @ExceptionHandler(RateLimitExceededException.class)
+    public ResponseEntity<Result<Void>> handleRateLimitExceeded(RateLimitExceededException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(ex.getRetryAfterSeconds()))
+                .body(Result.failure(ex.getErrorCode(), ex.getMessage()));
     }
 
     // 请求体不是合法 JSON，或 JSON 字段类型对不上

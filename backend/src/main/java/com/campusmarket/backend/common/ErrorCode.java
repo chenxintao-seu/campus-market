@@ -10,6 +10,7 @@ public enum ErrorCode {
     USERNAME_ALREADY_EXISTS(40901, "用户名已存在", HttpStatus.CONFLICT),
     STATE_CONFLICT(40902, "当前状态不允许该操作，请刷新后重试", HttpStatus.CONFLICT),
     INVALID_CREDENTIALS(40101, "用户名或密码错误", HttpStatus.UNAUTHORIZED),
+    TOO_MANY_REQUESTS(42901, "请求过于频繁，请稍后重试", HttpStatus.TOO_MANY_REQUESTS),
     UNAUTHORIZED(40100, "未登录或登录已过期", HttpStatus.UNAUTHORIZED),
     FORBIDDEN(40301, "无权操作该商品", HttpStatus.FORBIDDEN),
     ADMIN_REQUIRED(40302, "需要管理员权限", HttpStatus.FORBIDDEN),
