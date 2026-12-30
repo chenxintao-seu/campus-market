@@ -4,10 +4,15 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.campusmarket.backend.entity.Item;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface ItemMapper extends BaseMapper<Item> {
+
+    // Day 16：确认提案时先锁住商品行，再按当前数据库值复核状态、标题、价格和卖家。
+    @Select("SELECT * FROM item WHERE id = #{itemId} AND deleted = 0 FOR UPDATE")
+    Item selectByIdForUpdate(@Param("itemId") Long itemId);
 
     // 预约的第一道闸门：判断和改状态在同一条 UPDATE，并检查影响行数。
     @Update("""

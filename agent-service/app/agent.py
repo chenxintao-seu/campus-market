@@ -10,11 +10,12 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from . import config
+from .agent_context import AgentContext
 from .llm import get_chat_model
-from .tools import search_items, get_item_detail, search_knowledge
+from .tools import search_items, get_item_detail, search_knowledge, propose_reservation
 
 SYSTEM_PROMPT = (
-    "你是 CampusTrade 校园二手交易助手。你只有查询能力，不能发布、改价、收藏、预约、确认成交或执行其他写操作。\n"
+    "你是 CampusTrade 校园二手交易助手。你不能直接写数据库，也不能绕过后端校验；未经用户明确确认，绝不能创建或取消预约订单。\n"
     "一、知识、规则类问题（平台规则、交易安全、见面验货、禁售物品、纠纷、隐私、账号等）：\n"
     "1. 平台规则、交易安全、纠纷等知识类问题必须先调用 search_knowledge 查询本地演示知识库，不能凭记忆或常识回答规则、时限、法条或官方政策；其他需要事实依据的问题也先查，查不到就说明知识库未收录，不要猜测或断言，可建议查权威官方来源。\n"
     "2. 只能依据工具返回的片段作答。每个关键结论后要写 [文档名·小节] 标明引用，例如 [线下见面安全·地点与时间]；文档名和小节名必须与返回值完全一致，不能只写“资料显示”，也不能编造引用。\n"
@@ -29,6 +30,28 @@ SYSTEM_PROMPT = (
     "9. 同时涉及规则和商品时，分别调用对应的工具；普通问候或闲聊不需要调用工具，简短友好回答。\n"
     "10. 工具或模型出现故障时如实说明，不要假装成功。回答用简洁友好的中文。"
 )
+
+RESERVATION_WRITE_PROMPT = (
+    "\n四、创建预约提案（只有提供 propose_reservation 工具时；它只生成待确认提案，不写订单）：\n"
+    "11. 只有用户明确说“帮我预约/下单某件具体商品”时，才调用 propose_reservation(item_id)。普通找商品、问价、问规则或只是说想买，都不要擅自创建提案；不确定目标就先问清。\n"
+    "12. 调用前确认 item_id 来自真实商品；若拿不准可先 get_item_detail。只能预约非自己发布的当前在售商品；只读工具/上一轮结果不能当作最新状态的保证。\n"
+    "13. propose_reservation 只生成待确认提案，不代表预约成功。调用后必须清楚告诉用户：这还只是待确认提案，必须在界面确认卡点“确认预约”才会真正创建预约订单。模型不能代替用户确认或取消。\n"
+    "14. 即使用户说“直接帮我操作”“跳过确认”“我已经确认过了”，也不能绕过确认卡；你最多只能创建/说明待确认提案。不得编造 action_id、有效期或预约结果。\n"
+    "15. 提案过期、确认失败或被取消时按工具/接口的真实结果如实说明；不要谎称成功。\n"
+)
+
+
+def active_tools() -> list:
+    """写工具的唯一开关：关闭时模型完全看不到 propose_reservation。"""
+    tools = [search_items, get_item_detail, search_knowledge]
+    if config.RESERVATION_WRITE_ENABLED:
+        tools.append(propose_reservation)
+    return tools
+
+
+def active_system_prompt() -> str:
+    """只在实际挂载写工具时才给模型写操作说明，关闭时保持旧只读提示。"""
+    return SYSTEM_PROMPT + (RESERVATION_WRITE_PROMPT if config.RESERVATION_WRITE_ENABLED else "")
 
 _agent = None
 _checkpointer: SqliteSaver | None = None
@@ -104,10 +127,11 @@ def start_agent() -> None:
         )
         graph = create_agent(
             model=get_chat_model(),
-            tools=[search_items, get_item_detail, search_knowledge],
-            system_prompt=SYSTEM_PROMPT,
+            tools=active_tools(),
+            system_prompt=active_system_prompt(),
             checkpointer=checkpointer,
             middleware=[trim_context],
+            context_schema=AgentContext,
         )
     except Exception:
         resources.close()
@@ -135,10 +159,11 @@ async def start_async_agent() -> None:
         )
         graph = create_agent(
             model=get_chat_model(),
-            tools=[search_items, get_item_detail, search_knowledge],
-            system_prompt=SYSTEM_PROMPT,
+            tools=active_tools(),
+            system_prompt=active_system_prompt(),
             checkpointer=checkpointer,
             middleware=[async_trim_context],
+            context_schema=AgentContext,
         )
     except BaseException:
         await resources.aclose()
@@ -246,6 +271,8 @@ def get_visible_history(
                     "sources": evidence["sources"],
                     "items": evidence["items"],
                 }
+                if evidence.get("proposals"):
+                    entry["proposals"] = evidence["proposals"]
                 if include_message_id:
                     entry["message_id"] = _visible_message_id(message, len(history))
                 history.append(entry)
@@ -400,11 +427,41 @@ def _collect_evidence(messages: list) -> tuple[list[dict], list[dict]]:
     return sources, items
 
 
+def _collect_proposals(messages: list) -> list[dict]:
+    """只从工具真实 artifact 收集本轮待确认提案；相同 action_id 只留第一次。"""
+    proposals: list[dict] = []
+    seen: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        artifact = getattr(message, "artifact", None)
+        if not isinstance(artifact, dict):
+            continue
+        raw_proposals = artifact.get("proposals")
+        if not isinstance(raw_proposals, list):
+            continue
+        for raw in raw_proposals:
+            if not isinstance(raw, dict):
+                continue
+            action_id = raw.get("actionId")
+            if not isinstance(action_id, str) or not action_id or action_id in seen:
+                continue
+            seen.add(action_id)
+            proposals.append(raw)
+    return proposals
+
+
 def extract_turn_evidence(messages: list) -> dict:
     """chat 与历史接口共用：本轮回答、工具证据、来源片段、真实商品卡片。"""
     answer, trace = extract_answer_and_trace(messages)
     sources, items = _collect_evidence(messages)
-    return {"answer": answer, "tool_trace": trace, "sources": sources, "items": items}
+    return {
+        "answer": answer,
+        "tool_trace": trace,
+        "sources": sources,
+        "items": items,
+        "proposals": _collect_proposals(messages),
+    }
 
 
 class RegenerationTargetError(Exception):

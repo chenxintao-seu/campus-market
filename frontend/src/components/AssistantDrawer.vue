@@ -30,6 +30,7 @@ import SafeMarkdown from './SafeMarkdown.vue'
 import AssistantEvidence from './AssistantEvidence.vue'
 import AssistantFeedback from './AssistantFeedback.vue'
 import AssistantMessageActions from './AssistantMessageActions.vue'
+import ReservationProposalCard from './ReservationProposalCard.vue'
 
 const SUGGESTIONS = [
   '帮我找 500 元内的在售自行车',
@@ -145,6 +146,7 @@ function normalizeHistoryMessage(item) {
     tool_trace: Array.isArray(item?.tool_trace) ? item.tool_trace : [],
     sources: Array.isArray(item?.sources) ? item.sources : [],
     items: Array.isArray(item?.items) ? item.items : [],
+    proposals: Array.isArray(item?.proposals) ? item.proposals.filter((proposal) => proposal?.actionId) : [],
     streaming: false,
     regenerating: false,
   }
@@ -153,14 +155,14 @@ function normalizeHistoryMessage(item) {
 function makeOptimisticUser(text) {
   return {
     key: makeLocalKey('user'), role: 'user', content: text, message_id: null,
-    tool_trace: [], sources: [], items: [], streaming: false, regenerating: false,
+    tool_trace: [], sources: [], items: [], proposals: [], streaming: false, regenerating: false,
   }
 }
 
 function makeStreamingAssistant() {
   return {
     key: makeLocalKey('assistant'), role: 'assistant', content: '', message_id: null,
-    tool_trace: [], sources: [], items: [], streaming: true, regenerating: false,
+    tool_trace: [], sources: [], items: [], proposals: [], streaming: true, regenerating: false,
   }
 }
 
@@ -171,6 +173,7 @@ function applyAssistantResult(message, data) {
   message.tool_trace = Array.isArray(data?.tool_trace) ? data.tool_trace : []
   message.sources = Array.isArray(data?.sources) ? data.sources : []
   message.items = Array.isArray(data?.items) ? data.items : []
+  message.proposals = Array.isArray(data?.proposals) ? data.proposals.filter((proposal) => proposal?.actionId) : []
   if (typeof data?.message_id === 'string' && data.message_id) message.message_id = data.message_id
   message.streaming = false
   message.regenerating = false
@@ -182,6 +185,7 @@ function snapshotAssistant(message) {
     tool_trace: message.tool_trace,
     sources: message.sources,
     items: message.items,
+    proposals: Array.isArray(message.proposals) ? message.proposals.map((proposal) => ({ ...proposal })) : [],
     message_id: message.message_id,
   }
 }
@@ -191,6 +195,7 @@ function restoreAssistant(message, snapshot) {
   message.tool_trace = snapshot.tool_trace
   message.sources = snapshot.sources
   message.items = snapshot.items
+  message.proposals = Array.isArray(snapshot.proposals) ? snapshot.proposals : []
   message.message_id = snapshot.message_id
   message.streaming = false
   message.regenerating = false
@@ -236,6 +241,7 @@ function applyStreamEvent(message, received) {
 
 function hasVisibleProgress(message) {
   return message.tool_trace.length > 0 || message.sources.length > 0 || message.items.length > 0
+    || message.proposals.length > 0
 }
 
 function canRegenerateFor(message) {
@@ -244,6 +250,7 @@ function canRegenerateFor(message) {
     && message.role === 'assistant'
     && message.message_id
     && message.message_id === latestAssistantMessageId.value
+    && !message.proposals?.length
     && !sending.value
     && !streaming.value
     && !loadingMessages.value
@@ -694,6 +701,7 @@ async function performAttempt(attempt) {
     assistant.tool_trace = []
     assistant.sources = []
     assistant.items = []
+    assistant.proposals = []
     assistant.streaming = true
     assistant.regenerating = true
   } else {
@@ -744,7 +752,7 @@ async function performAttempt(attempt) {
         streaming.value = false
         clearStreamTimer()
         if (attempt.kind === 'regenerate') restoreAssistant(assistant, regenBackup)
-        else { assistant.content = ''; assistant.tool_trace = []; assistant.sources = []; assistant.items = [] }
+        else { assistant.content = ''; assistant.tool_trace = []; assistant.sources = []; assistant.items = []; assistant.proposals = [] }
         data = attempt.kind === 'regenerate'
           ? await sendRegenerateMessage(conversationId, attempt.messageId, attempt.itemId ?? null, attempt.requestId)
           : await sendChatMessage(conversationId, attempt.message, attempt.itemId ?? null, attempt.requestId)
@@ -831,6 +839,12 @@ function stopGeneration() {
   if (!streaming.value || !activeController) return
   stopRequested = true
   activeController.abort()
+}
+
+function updateMessageProposal(message, updated) {
+  if (!Array.isArray(message?.proposals) || !updated?.actionId) return
+  const index = message.proposals.findIndex((proposal) => proposal?.actionId === updated.actionId)
+  if (index !== -1) message.proposals.splice(index, 1, updated)
 }
 
 async function handleClearContext() {
@@ -962,7 +976,7 @@ onBeforeUnmount(() => {
           <span class="assistant-logo" aria-hidden="true">AI</span>
           <div>
             <h2 class="assistant-title">交易助手</h2>
-            <p class="assistant-subtitle">只读查询，不会修改商品、收藏或预约</p>
+            <p class="assistant-subtitle">查询商品与规则 · 预约需你确认提案</p>
           </div>
         </div>
         <button
@@ -1047,7 +1061,7 @@ onBeforeUnmount(() => {
           <div v-if="!messages.length" class="assistant-welcome">
             <span class="assistant-welcome-badge" aria-hidden="true">AI</span>
             <h3>这个会话还是空的</h3>
-            <p>可以点下面的例子，或者直接在输入框里问。回答需要一点时间，请等加载结束。</p>
+            <p>可以问商品或规则；也可以让我为某件在售商品创建待确认预约提案，只有你点确认后才会下单。回答需要一点时间，请等加载结束。</p>
             <div class="assistant-suggestions">
               <button
                 v-for="suggestion in SUGGESTIONS"
@@ -1086,6 +1100,14 @@ onBeforeUnmount(() => {
               </div>
               <SafeMarkdown v-if="message.role === 'assistant'" :content="message.content" />
               <p v-else class="assistant-user-text">{{ message.content }}</p>
+              <template v-if="message.role === 'assistant'">
+                <ReservationProposalCard
+                  v-for="proposal in message.proposals || []"
+                  :key="proposal.actionId"
+                  :proposal="proposal"
+                  @updated="updateMessageProposal(message, $event)"
+                />
+              </template>
               <AssistantEvidence
                 v-if="message.role === 'assistant' && (!message.streaming || hasVisibleProgress(message))"
                 :tool-trace="message.tool_trace || []"

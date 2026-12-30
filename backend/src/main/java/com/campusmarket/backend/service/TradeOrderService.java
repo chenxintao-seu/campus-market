@@ -182,4 +182,13 @@ public class TradeOrderService {
                 })
                 .toList();
     }
+
+    /** Day 16：只读查询一条原预约订单的既有视图，供预约提案响应附带订单状态。 */
+    public OrderViewResponse getOrderView(Long orderId) {
+        TradeOrder order = orderId == null ? null : tradeOrderMapper.selectById(orderId);
+        if (order == null) {
+            return null;
+        }
+        return buildViews(List.of(order)).get(0);
+    }
 }

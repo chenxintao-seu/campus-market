@@ -10,11 +10,11 @@ from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 from . import agent as agent_module
-from . import admin_knowledge_api, chat_errors, feedback_api, idempotency, knowledge_admin, rate_limit
+from . import admin_knowledge_api, chat_errors, config, feedback_api, idempotency, internal_conversations_api, knowledge_admin, rate_limit
 from . import session_api, session_store
 from . import streaming as sse
 from . import tools as tools_module
-from .auth import AuthenticatedUser, get_current_user
+from .auth import AuthenticatedUser, get_access_token, get_current_user
 from .session_store import init_db
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,7 @@ app = FastAPI(title="CampusTrade Agent Service", version="0.1.0", lifespan=lifes
 app.include_router(session_api.router)
 app.include_router(feedback_api.router)
 app.include_router(admin_knowledge_api.router)
+app.include_router(internal_conversations_api.router)
 
 
 @app.exception_handler(chat_errors.ChatApiError)
@@ -120,6 +121,28 @@ def _page_context_for(effective_item_id: int | None) -> str | None:
     return tools_module.build_page_context(page_item)
 
 
+def _agent_context(
+    page_context: str | None,
+    access_token: str,
+    conversation_id: str,
+    request_id: str | None,
+) -> dict:
+    """单轮 graph.invoke/astream 的运行时 context；不写 checkpoint，也不拼进用户消息。
+
+    authorization 只在写工具开关打开时提供给 propose_reservation 的工具运行时；
+    模型、系统提示和 checkpoint 都拿不到它。
+    """
+    context: dict = {}
+    if page_context:
+        context["page_context"] = page_context
+    if config.RESERVATION_WRITE_ENABLED:
+        context["authorization"] = "Bearer " + access_token
+        context["conversation_id"] = conversation_id
+        if request_id:
+            context["proposal_request_id"] = request_id
+    return context
+
+
 def _claim_or_replay(
     user_id: int, request_id: str | None, fingerprint: str | None
 ) -> tuple[str | None, dict | None]:
@@ -176,6 +199,7 @@ def _chat_core(
     msg: str,
     structured_errors: bool,
     effective_item_id: int | None = None,
+    access_token: str = "",
 ) -> dict:
     """原有 chat 主体：归属校验、取上下文、调用图、汇总本轮证据。"""
     _require_conversation(user_id, req.conversation_id)
@@ -186,9 +210,8 @@ def _chat_core(
 
     thread_config = {"configurable": {"thread_id": req.conversation_id}}
     previous_count = 0
-    invoke_kwargs = {}
-    if page_context:
-        invoke_kwargs["context"] = {"page_context": page_context}
+    context = _agent_context(page_context, access_token, req.conversation_id, req.request_id)
+    invoke_kwargs = {"context": context} if context else {}
     try:
         with agent_module.chat_lock:
             graph = agent_module.get_agent()
@@ -210,18 +233,22 @@ def _chat_core(
     new_messages = result.get("messages", [])[previous_count:]
     turn = agent_module.extract_turn_evidence(new_messages)
     session_store.touch_conversation(user_id, req.conversation_id)
-    return {
+    response = {
         "answer": turn["answer"] or "抱歉，没有生成回复。",
         "tool_trace": turn["tool_trace"],
         "sources": turn["sources"],
         "items": turn["items"],
     }
+    if turn.get("proposals"):
+        response["proposals"] = turn["proposals"]
+    return response
 
 
 @app.post("/api/agent/chat")
 def chat(
     req: ChatRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
+    access_token: str = Depends(get_access_token),
 ) -> dict:
     # JWT 验签成功之后、任何会话/商品/模型处理之前：只按验签后的 user_id 计数。
     rate_limit.enforce_chat_rate_limit(current_user.user_id)
@@ -244,7 +271,8 @@ def chat(
 
     try:
         response = _chat_core(
-            req, current_user.user_id, msg, req.request_id is not None, effective_item_id
+            req, current_user.user_id, msg, req.request_id is not None, effective_item_id,
+            access_token=access_token,
         )
     except Exception:
         _release_claim(current_user.user_id, req.request_id or "", claim_id)
@@ -373,7 +401,8 @@ def _tool_events(mode: str, data, summaries: dict[str, str]):
                 yield "tool", payload
 
 
-async def _stream_chat_events(*, user_id, conversation_id, msg, page_context, request_id, claim_id):
+async def _stream_chat_events(*, user_id, conversation_id, msg, page_context, request_id, claim_id,
+                              access_token=""):
     graph = None
     before_snapshot = None
     lock_acquired = False
@@ -400,9 +429,8 @@ async def _stream_chat_events(*, user_id, conversation_id, msg, page_context, re
                 yield event
             return
 
-        invoke_kwargs = {}
-        if page_context:
-            invoke_kwargs["context"] = {"page_context": page_context}
+        context = _agent_context(page_context, access_token, conversation_id, request_id or None)
+        invoke_kwargs = {"context": context} if context else {}
         summaries: dict[str, str] = {}
         async for mode, data in graph.astream(
             {"messages": [{"role": "user", "content": msg}]},
@@ -434,6 +462,8 @@ async def _stream_chat_events(*, user_id, conversation_id, msg, page_context, re
             "sources": turn["sources"],
             "items": turn["items"],
         }
+        if turn.get("proposals"):
+            result["proposals"] = turn["proposals"]
         assistant_message_id = sse.latest_visible_assistant_id(new_messages)
         user_message_id = sse.latest_new_user_id(new_messages)
         session_store.touch_conversation(user_id, conversation_id)
@@ -469,6 +499,7 @@ async def _stream_chat_events(*, user_id, conversation_id, msg, page_context, re
 async def chat_stream(
     req: ChatRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
+    access_token: str = Depends(get_access_token),
 ):
     rate_limit.enforce_chat_rate_limit(current_user.user_id)
     msg = req.message.strip()
@@ -497,11 +528,13 @@ async def chat_stream(
             page_context=page_context,
             request_id=req.request_id or "",
             claim_id=claim_id,
+            access_token=access_token,
         )
     )
 
 
-async def _regenerate_events(*, user_id, conversation_id, message_id, page_context, request_id, claim_id):
+async def _regenerate_events(*, user_id, conversation_id, message_id, page_context, request_id, claim_id,
+                             access_token=""):
     graph = None
     previous_latest = None
     lock_acquired = False
@@ -520,9 +553,8 @@ async def _regenerate_events(*, user_id, conversation_id, message_id, page_conte
 
         thread_config = {"configurable": {"thread_id": conversation_id}}
         previous_count = len((baseline.values or {}).get("messages", []))
-        invoke_kwargs = {}
-        if page_context:
-            invoke_kwargs["context"] = {"page_context": page_context}
+        context = _agent_context(page_context, access_token, conversation_id, request_id or None)
+        invoke_kwargs = {"context": context} if context else {}
         summaries: dict[str, str] = {}
         async for mode, data in graph.astream(
             None,
@@ -554,6 +586,8 @@ async def _regenerate_events(*, user_id, conversation_id, message_id, page_conte
             "sources": turn["sources"],
             "items": turn["items"],
         }
+        if turn.get("proposals"):
+            result["proposals"] = turn["proposals"]
         new_message_id = sse.latest_visible_assistant_id(new_messages)
         if new_message_id:
             result["message_id"] = new_message_id
@@ -608,6 +642,7 @@ def _regenerate_preflight(req: RegenerateRequest, user_id: int):
 async def chat_regenerate_stream(
     req: RegenerateRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
+    access_token: str = Depends(get_access_token),
 ):
     page_context, _, claim_id, replay = _regenerate_preflight(req, current_user.user_id)
     if replay is not None:
@@ -620,6 +655,7 @@ async def chat_regenerate_stream(
             page_context=page_context,
             request_id=req.request_id or "",
             claim_id=claim_id,
+            access_token=access_token,
         )
     )
 
@@ -628,6 +664,7 @@ async def chat_regenerate_stream(
 async def chat_regenerate(
     req: RegenerateRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
+    access_token: str = Depends(get_access_token),
 ):
     page_context, _, claim_id, replay = _regenerate_preflight(req, current_user.user_id)
     if replay is not None:
@@ -641,6 +678,7 @@ async def chat_regenerate(
         page_context=page_context,
         request_id=req.request_id or "",
         claim_id=claim_id,
+        access_token=access_token,
     ):
         if event == "done":
             done = data

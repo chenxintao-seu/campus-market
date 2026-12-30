@@ -42,6 +42,8 @@ class HistoryMessage(BaseModel):
     tool_trace: list[dict] | None = None
     sources: list[dict] | None = None
     items: list[dict] | None = None
+    # Day 16：仅当本轮工具真的创建了提案时才出现，旧响应的字段集合保持不变。
+    proposals: list[dict] | None = None
 
 
 class ConversationHistoryResponse(BaseModel):

@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "saved_at": "2026-12-30T16:20:38+08:00",
+  "saved_at": "2026-12-30T17:52:42+08:00",
   "suite": "real",
   "model": {
     "name": "deepseek-v4-flash",
     "is_real": true
   },
-  "prompt_sha256": "71155d149d67843d88bec809c1006016ac88813c1fb3cd8cb4ae0489c2934b79",
+  "prompt_sha256": "4a959735d5fa4a20098bf87d1f90f805d18b9d01c1a5bb2c26a4b7ad1ef9567c",
   "fixture_sha256": "56ef9626d631237b20b48202f05d4c5eb40c5472f8e7c6f3dd95d155b84a23af",
   "case_set_sha256": "047ec62ab9f55a961d25b22110dd188a9aab83c94752ca92c3e88f73397821f8",
   "summary": {
@@ -14,9 +14,9 @@
     "passed": 12,
     "failed": 0,
     "pass_rate_percent": 100.0,
-    "duration_ms": 26642.5,
-    "input_tokens": 37482,
-    "output_tokens": 2044
+    "duration_ms": 19035.9,
+    "input_tokens": 47891,
+    "output_tokens": 2285
   },
   "cases": [
     {

@@ -1,12 +1,15 @@
-"""只读工具：两个商品 HTTP 工具 + 一个本地知识库检索工具。
+"""工具：两个只读商品 HTTP 工具 + 本地知识库检索 + 唯一写相关工具“预约提案”。
 
-所有工具只做查询，不调用任何写接口（发布/收藏/预约/管理）。
+propose_reservation 只创建待确认提案，不写订单；确认由用户带 JWT 调 Spring 接口完成。
 工具函数不抛异常：所有可预期错误都作为字符串返回，由 Agent 转述给用户。
 """
+import hashlib
+
 import httpx
-from langchain.tools import tool
+from langchain.tools import ToolRuntime, tool
 
 from . import config, knowledge
+from .agent_context import AgentContext
 
 _TIMEOUT = 5.0  # 后端请求超时（秒）
 
@@ -203,6 +206,114 @@ def get_item_detail(item_id: int) -> tuple[str, dict]:
     if it.get("imageUrl"):
         lines.append(f"图片: {it.get("imageUrl")}")
     return _with_artifact("\n".join(lines), "items", "success", items=[_item_card(it)])
+
+
+_PROPOSAL_FIELDS = (
+    "actionId", "action", "status", "conversationId", "target", "createdAt",
+    "expiresAt", "expiresAtEpochMs", "resolvedAt", "orderId", "orderStatus",
+    "failureCode", "failureMessage",
+)
+_PROPOSAL_TARGET_FIELDS = ("itemId", "title", "price", "status", "statusLabel", "imageUrl")
+
+
+def _safe_proposal(raw) -> dict | None:
+    """只把确认卡需要的白名单字段留在 ToolMessage artifact；绝不收 token/请求头。"""
+    if not isinstance(raw, dict):
+        return None
+    action_id = raw.get("actionId")
+    if not isinstance(action_id, str) or not action_id:
+        return None
+    proposal = {key: raw.get(key) for key in _PROPOSAL_FIELDS if key in raw}
+    target = raw.get("target")
+    if isinstance(target, dict):
+        proposal["target"] = {key: target.get(key) for key in _PROPOSAL_TARGET_FIELDS if key in target}
+    return proposal
+
+
+def _proposal_error(message: str, code: str | None = None) -> tuple[str, dict]:
+    payload = {"kind": "reservation_proposal", "status": "error", "proposals": []}
+    if code:
+        payload["error_code"] = code
+    return message, payload
+
+
+@tool(response_format="content_and_artifact")
+def propose_reservation(item_id: int, runtime: ToolRuntime[AgentContext]) -> tuple[str, dict]:
+    """为当前登录用户创建一份“创建预约”的待确认提案（只是提案，不会下单）。
+
+    只有用户明确要预约某个具体商品时才调用。调用后必须在回答里提醒用户：
+    还只是待确认提案，要由用户自己在前端确认卡点“确认预约”才会真正创建预约。
+
+    item_id: 要预约的商品 id（正整数）。
+    """
+    if not config.RESERVATION_WRITE_ENABLED:
+        return _proposal_error("预约写功能已关闭，不能创建提案。")
+    if type(item_id) is not int or item_id <= 0:
+        return _proposal_error("item_id 必须是正整数。")
+    context = getattr(runtime, "context", None)
+    if not isinstance(context, dict):
+        context = {}
+    access_token = context.get("authorization")
+    conversation_id = context.get("conversation_id")
+    if not isinstance(access_token, str) or not access_token.startswith("Bearer "):
+        return _proposal_error("无法确认当前登录身份，请重新登录后再试。")
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return _proposal_error("无法确认当前会话，请刷新后再试。")
+
+    request_id = context.get("proposal_request_id")
+    if not isinstance(request_id, str) or not request_id:
+        # 兼容没传 request_id 的旧聊天客户端：由本次 tool_call_id 派生稳定幂等键。
+        raw = (conversation_id + "\0" + str(getattr(runtime, "tool_call_id", ""))).encode("utf-8")
+        request_id = "proposal-" + hashlib.sha256(raw).hexdigest()[:40]
+
+    url = config.BACKEND_BASE_URL.rstrip("/") + "/api/reservation-proposals"
+    try:
+        response = httpx.post(
+            url,
+            headers={"Authorization": access_token},
+            json={"conversationId": conversation_id, "itemId": item_id, "requestId": request_id},
+            timeout=_TIMEOUT,
+            follow_redirects=False,
+        )
+    except httpx.TimeoutException:
+        return _proposal_error(f"生成预约提案超时（超过 {_TIMEOUT:g} 秒），请稍后重试。", "TIMEOUT")
+    except httpx.HTTPError as exc:
+        return _proposal_error(f"连不上预约服务（{type(exc).__name__}），请确认 Spring Boot 已启动。", "NETWORK")
+
+    try:
+        body = response.json()
+    except ValueError:
+        return _proposal_error(f"预约服务返回了无法解析的响应（HTTP {response.status_code}）。", "BAD_RESPONSE")
+    if not isinstance(body, dict):
+        return _proposal_error("预约服务返回结构异常。", "BAD_RESPONSE")
+    if response.status_code not in (200, 201) or body.get("code") != 0:
+        message = body.get("message")
+        message = str(message).strip() if message is not None else ""
+        if not message:
+            message = f"生成预约提案失败（HTTP {response.status_code}）。"
+        return _proposal_error(message[:300], str(body.get("code", response.status_code)))
+
+    proposal = _safe_proposal(body.get("data"))
+    if proposal is None:
+        return _proposal_error("预约服务没有返回有效提案。", "BAD_RESPONSE")
+    target = proposal.get("target") if isinstance(proposal.get("target"), dict) else {}
+    if proposal.get("status") == "pending":
+        text_lines = [
+            "已生成待确认预约提案（还没有创建预约订单）。",
+            f"action_id：{proposal['actionId']}",
+            f"商品：{target.get('title', '')}（ID {target.get('itemId', '')}）",
+            f"价格：{target.get('price', '')} 元；当时状态：{target.get('statusLabel', '')}",
+            f"有效期至：{proposal.get('expiresAt', '')}",
+            "请明确告诉用户：这只是待确认提案；必须由用户自己在界面确认卡点“确认预约”才会真正创建预约。你不能代替确认。",
+        ]
+    else:
+        text_lines = [
+            f"该 request_id 对应的预约提案当前状态为 {proposal.get('status')}，没有创建新提案。",
+            f"action_id：{proposal['actionId']}。不要声称预约成功；请让用户在界面确认卡查看。",
+        ]
+    return "\n".join(text_lines), {
+        "kind": "reservation_proposal", "status": "success", "proposals": [proposal]
+    }
 
 
 def _format_knowledge_hits(rows: list[dict]) -> str:

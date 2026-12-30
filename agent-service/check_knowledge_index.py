@@ -1,19 +1,53 @@
 """第 3 步自检：Chroma 持久化、chunk 元数据、切块覆盖与检索基线。"""
 from __future__ import annotations
 
+import sqlite3
 import sys
+import tempfile
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 
-from app import knowledge
+from app import config, knowledge, tools as tools_module
 
 REQUIRED_METADATA = {
     "doc_id", "doc_title", "section", "source", "updated_at",
     "category", "file", "chunk_index", "chunk_count", "demo_only",
 }
 BGE_MAX_INPUT_TOKENS = 512
-MAX_OFF_TOPIC_SIMILARITY = 0.40
+# Day 16：Day 15 管理端可以合法发布实验文档，实际题库已从 seed 的 12 篇变为 13 篇。
+# 这里比对“当前发布快照”，库外阈值引用工具真正使用的 0.42，而不是 Day10 前的 0.40 候选值。
+MAX_OFF_TOPIC_SIMILARITY = tools_module._KNOWLEDGE_MIN_SIMILARITY
+
+
+def _published_chunks():
+    """从已发布工作副本构造期望块；没有管理端数据时退回仓库 seed。
+
+    published_revision != revision 表示管理端有尚未重建的暂存修改；此时当前 Chroma
+    本来就不应与工作副本一致，提示先完成管理端重建再运行这个旧检查。
+    """
+    db = sqlite3.connect(str(config.AGENT_DB_PATH))
+    db.row_factory = sqlite3.Row
+    try:
+        try:
+            rows = db.execute(
+                "SELECT filename, content, revision, published_revision FROM knowledge_documents ORDER BY filename"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+    finally:
+        db.close()
+    if not rows:
+        return knowledge.build_chunks()
+    pending = [row["filename"] for row in rows if row["published_revision"] != row["revision"]]
+    if pending:
+        raise RuntimeError("存在待重建的工作副本，请先完成管理端重建再运行：" + ", ".join(pending[:3]))
+    with tempfile.TemporaryDirectory(prefix="campus-kb-index-check-") as tmp:
+        dir_path = Path(tmp)
+        for row in rows:
+            (dir_path / row["filename"]).write_text(row["content"], encoding="utf-8", newline="\n")
+        return knowledge.build_chunks(dir_path)
 
 # 第 3 步只做检索 smoke；第 6 步再做完整的 8+ 题、带引用对照验收。
 RETRIEVAL_CASES = [
@@ -43,7 +77,7 @@ def main() -> int:
             errors.append(message)
 
     try:
-        chunks = knowledge.build_chunks()
+        chunks = _published_chunks()
         expected = {c.chunk_id: c for c in chunks}
         doc_count = len({c.doc_id for c in chunks})
         section_count = len({(c.doc_title, c.section) for c in chunks})
@@ -132,7 +166,7 @@ def main() -> int:
         need(max(off_scores) < MAX_OFF_TOPIC_SIMILARITY,
              f"库外问题相似度 >= {MAX_OFF_TOPIC_SIMILARITY}: {off_scores}")
         print("[off-topic top1 similarity] " + ", ".join(f"{x:.4f}" for x in off_scores)
-              + f"；都低于 {MAX_OFF_TOPIC_SIMILARITY}（第 4 步工具阈值候选）")
+              + f"；都低于实际工具阈值 {MAX_OFF_TOPIC_SIMILARITY}")
 
     except Exception as exc:
         print(f"自检异常：{type(exc).__name__}: {exc}")

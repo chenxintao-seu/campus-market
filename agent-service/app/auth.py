@@ -47,10 +47,8 @@ def verify_token(token: str) -> AuthenticatedUser:
     return AuthenticatedUser(user_id=int(subject), username=username)
 
 
-def get_current_user(
-    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
-) -> AuthenticatedUser:
-    """FastAPI 依赖：只从 Authorization: Bearer 头取 token，再得到当前用户。"""
+def _require_bearer_value(authorization: str | None) -> str:
+    """只校验 Bearer 头形状，返回原始 token 字符串；不记录、不返回给客户端。"""
     if not authorization:
         raise _unauthorized()
     scheme, separator, raw_token = authorization.partition(" ")
@@ -62,4 +60,18 @@ def get_current_user(
         or any(ch.isspace() for ch in token)
     ):
         raise _unauthorized()
-    return verify_token(token)
+    return token
+
+
+def get_access_token(
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> str:
+    """Day 16：给已验签的聊天端点注入本轮 JWT；只放运行时 context，不进 checkpoint/模型。"""
+    return _require_bearer_value(authorization)
+
+
+def get_current_user(
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthenticatedUser:
+    """FastAPI 依赖：只从 Authorization: Bearer 头取 token，再得到当前用户。"""
+    return verify_token(_require_bearer_value(authorization))

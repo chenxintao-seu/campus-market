@@ -94,7 +94,10 @@ def main() -> int:
             graph = agent_module.get_agent()
             tool_node = graph.nodes["tools"].bound
             registered_tools = set(tool_node.tools_by_name)
-            check("编译后 ToolNode 恰好注册三个工具", registered_tools == {"search_items", "get_item_detail", "search_knowledge"})
+            expected_tools = {"search_items", "get_item_detail", "search_knowledge"}
+            if agent_module.config.RESERVATION_WRITE_ENABLED:
+                expected_tools.add("propose_reservation")
+            check("编译后 ToolNode 注册原只读工具，且只按 feature flag 增加提案工具", registered_tools == expected_tools)
             print("         ToolNode.tools_by_name: " + ", ".join(sorted(registered_tools)))
 
             kb_result = graph.invoke(

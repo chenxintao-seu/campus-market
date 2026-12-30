@@ -57,7 +57,9 @@ class FakeGraph:
     def get_state(self, config: dict[str, Any]) -> SimpleNamespace:
         return SimpleNamespace(values={})
 
-    def invoke(self, payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    def invoke(self, payload: dict[str, Any], config: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        # Day 16 起 /api/agent/chat 会透传每轮 runtime context；真实图接受 context，
+        # 假图也接受/忽略这个额外关键字，认证行为断言不变。
         return {"messages": [AIMessage(content="认证自检回复")]}
 
 

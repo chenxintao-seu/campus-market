@@ -470,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             "duration_ms": round((time.perf_counter() - started) * 1000, 1),
             "model": model_info,
             "git_commit": _git_commit(),
-            "prompt_sha256": _sha256_text(agent_module.SYSTEM_PROMPT),
+            "prompt_sha256": _sha256_text(agent_module.active_system_prompt()),
             "fixture_sha256": _fixture_sha256(),
             "case_set_sha256": _case_set_sha256(),
             "golden_case_count": len(cases),

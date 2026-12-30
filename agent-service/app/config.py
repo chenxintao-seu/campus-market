@@ -139,3 +139,18 @@ CHAT_IDEMPOTENCY_FAILURE_MODE = _optional_failure_mode_env(
 # ===== Day 15：Spring Boot 管理代理 -> FastAPI 内部知识库接口的专用凭据 =====
 # 浏览器 JWT 不参与这个凭据；只放本地 .env，不进仓库、前端或日志。
 KNOWLEDGE_ADMIN_TOKEN = os.getenv("KNOWLEDGE_ADMIN_TOKEN", "").strip()
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
+        raise ConfigError(f"环境变量 {name} 只能是 true 或 false")
+    return raw in {"1", "true", "yes", "on"}
+
+
+# ===== Day 16：AI 预约提案（可关闭的写工具；默认开启，可设 .env RESERVATION_WRITE_ENABLED=false）=====
+# 模型只能调用 propose_reservation 生成待确认提案；真正确认订单由浏览器带 JWT
+# 调 Spring 的 /api/reservation-proposals 完成。开关关闭时不把工具交给模型。
+RESERVATION_WRITE_ENABLED = _bool_env("RESERVATION_WRITE_ENABLED", True)
